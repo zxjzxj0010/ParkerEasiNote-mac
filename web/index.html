@@ -15,5 +15,31 @@ iframe { display: block; width: 100%; height: 100%; border: 0; }
   title="快捷白板10 在线版"
   allow="camera; microphone; fullscreen; clipboard-read; clipboard-write"
 ></iframe>
+<script>
+/* Mac 壳的消息桥：iframe 里的白板页面通过 postMessage 发来屏幕批注指令，
+   这里转发给 WKWebView 的 en10Screen messageHandler；没有宿主就回执 available:false。 */
+(function(){
+  function nativeHandler(){
+    try{
+      if(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.en10Screen){
+        return window.webkit.messageHandlers.en10Screen;
+      }
+    }catch(e){}
+    return null;
+  }
+  window.addEventListener('message', function(e){
+    var d = e.data;
+    if(!d || d.source !== 'en10-whiteboard') return;
+    var h = nativeHandler();
+    var payload = d.payload;
+    if(h && payload && payload.action && payload.action !== 'ping'){
+      try{ h.postMessage(payload); }catch(err){}
+    }
+    try{
+      if(e.source) e.source.postMessage({ source:'en10-native', event:'bridge', available: !!h }, '*');
+    }catch(err){}
+  });
+})();
+</script>
 </body>
 </html>

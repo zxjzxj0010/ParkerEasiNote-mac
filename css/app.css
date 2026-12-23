@@ -563,3 +563,14 @@ body.doc-mode #bottom-right { transform-origin: bottom right; }
 body.doc-mode #top-right { transform-origin: top right; }
 body.selecting #drawing-board{cursor:default}
 .hidden{display:none!important}
+
+/* ===== 屏幕批注（Mac）模式入口 / 停止批注 ===== */
+.tool-divider{width:1px;height:24px;margin:0 5px;background:rgba(255,255,255,.2);flex-shrink:0;border-radius:1px}
+body.compact-ui .tool-divider{display:none}
+.tool-btn.screen-entry.on{color:#fff}
+.tool-btn.screen-entry.on i{color:#2DC360}
+.tool-btn.screen-entry.on::after{content:'';position:absolute;top:7px;right:13px;width:6px;height:6px;border-radius:50%;background:#2DC360;box-shadow:0 0 0 2px rgba(15,38,30,.45)}
+.tool-btn.screen-stop{color:#ffb3ad}
+.tool-btn.screen-stop i{color:#ff5f56}
+.tool-btn.screen-stop:hover{color:#fff}
+.tool-btn.screen-stop:hover i{color:#ff7b72}

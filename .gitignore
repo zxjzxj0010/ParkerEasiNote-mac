@@ -26,3 +26,4 @@ __pycache__/
 
 # 本地临时文件（不提交）
 /temp/
+/desktop-build/macos/build/

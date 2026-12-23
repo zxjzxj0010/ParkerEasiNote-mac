@@ -35,6 +35,9 @@
         <button class="tool-btn" id="tool-undo"><i class="fas fa-undo"></i><span>撤销</span></button>
         <button class="tool-btn" id="tool-more" data-tool="more"><i class="fas fa-ellipsis-h"></i><span>更多</span></button>
         <button class="tool-btn" id="tool-ai"><i class="fas fa-feather-alt"></i><span>AI总结</span></button>
+        <span class="tool-divider" id="tool-screen-divider" aria-hidden="true"></span>
+        <button class="tool-btn screen-entry" id="tool-screen" title="批注屏幕（Mac）"><i class="fas fa-display"></i><span>批注屏幕</span></button>
+        <button class="tool-btn screen-stop" id="tool-screen-stop" style="display:none" title="停止批注"><i class="fas fa-circle-stop"></i><span>停止批注</span></button>
     </div>
 
     <div id="bottom-left">
@@ -174,6 +177,7 @@ window.MathJax = { tex:{ inlineMath:[['$','$'],['\\(','\\)']] }, svg:{ fontCache
 <script src="js/features/piano.js"></script>
 <script src="js/features/keypad.js"></script>
 <script src="js/features/toolbar.js"></script>
+<script src="js/features/screen-annotate.js"></script>
 <script src="js/features/archive.js"></script>
 </body>
 </html>
