@@ -76,6 +76,7 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 - 黑板处于全屏时点击屏幕批注，先退出全屏再进入批注；返回黑板后自动恢复全屏（同时兼容网页 `document.fullscreenElement` 全屏并在必要时由宿主兜底切回窗口全屏）；
 - 点「停止并保留」/「停止并清屏」后，底栏绿色高亮会移动到刚按下的停止按钮上，再次点画笔 / 橡皮开始批注时回到工具高亮；
 - 停止批注拆成三个按钮：**停止并保留**、**停止并清屏**、**返回黑板**；批注过程与批注间歇期悬浮底栏都保留在屏幕上；
+- 左下角菜单「关闭白板」与关闭主窗口（左上角红点 / `Cmd+W`）都会真正退出并结束进程：页面通过 `en10Screen` 桥发送 `{action:'exit'}`，宿主调用 `NSApp terminate:`；屏幕批注收起黑板只用 `orderOut:`，不会误触发退出；
 - 删除账号登录入口；批注模式画笔默认红色 4px，笔锋、多点触控、手掌橡皮等与黑板一致；
 - 仅实现 macOS 版，不关注 Windows 兼容性。
 
@@ -371,7 +372,7 @@ ParkerEasiNote-mac/
 ### 8.2 屏幕批注桥接
 
 - 宿主 → 页面：`window.EN10Screen.onNative({ event:'started' | 'stopped' | 'bridge', available })`；iframe 场景用 `postMessage({source:'en10-native', ...})` 转发；
-- 页面 → 宿主：`window.webkit.messageHandlers.en10Screen.postMessage({action:'start' | 'stop' | 'restoreFullscreen'})`；`restoreFullscreen` 用于网页全屏退出后脚本无权重新进入全屏时，由宿主把黑板窗口切回原生全屏；
+- 页面 → 宿主：`window.webkit.messageHandlers.en10Screen.postMessage({action:'start' | 'stop' | 'restoreFullscreen' | 'exit'})`；`restoreFullscreen` 用于网页全屏退出后脚本无权重新进入全屏时，由宿主把黑板窗口切回原生全屏；`exit` 让宿主调用 `NSApp terminate:` 完全退出程序；
 - `window.__EN10MacNative === true` 表示页面运行在 Mac 壳内。
 
 ### 8.3 修改后的自测
@@ -441,6 +442,10 @@ diff -q README.md web/src/README.md
 **Q：为什么手掌擦除没反应？**
 
 先确认橡皮面板里「手势橡皮（笔模式可用）」是开的、触发灵敏度不是 0；使用触屏 / 数位板而不是鼠标；并且当前是笔模式、画布上还没有其他手指正在书写（已有活跃触点时第二根落下按多指书写处理）。如果触屏设备只能上报单个触点，可用三指以上紧邻触点模拟手掌，或直接切换橡皮工具。
+
+**Q：点左下角菜单「关闭白板」后程序没有完全退出？**
+
+已修复：菜单「关闭白板」会通过 `en10Screen` 桥发送 `exit`，宿主调用 `NSApp terminate:` 结束进程；关闭主窗口（红点 / `Cmd+W`）同样会退出程序。屏幕批注期间收起黑板使用 `orderOut:` 而不是关闭窗口，因此不会误触发退出，也不会因关闭主窗口而丢掉批注层。
 
 **Q：网页版打开 PPT / 摄像头报错？**
 

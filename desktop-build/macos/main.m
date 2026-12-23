@@ -125,8 +125,9 @@ static void EN10ActivateApp(void)
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender
 {
-    /* 关掉黑板窗口不退出：屏幕批注 / 全屏切换期间窗口可能短暂全部隐藏，之后还要回来 */
-    return NO;
+    /* 关闭主窗口（左上角红点 / Cmd+W / 网页退出）就完全退出程序；
+       屏幕批注收起黑板用的是 orderOut: 而非 close，不会触发这里，进程仍会保持运行 */
+    return YES;
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag
@@ -170,6 +171,10 @@ static void EN10ActivateApp(void)
         [self.screenController stop];
     } else if ([action isEqualToString:@"restoreFullscreen"]) {
         [self.screenController enterNativeFullscreenIfNeeded];
+    } else if ([action isEqualToString:@"exit"] || [action isEqualToString:@"quit"] ||
+               [action isEqualToString:@"closeApp"]) {
+        /* 左下角菜单「关闭白板」：真正结束后台进程，而不只是关掉/清空窗口 */
+        [NSApp terminate:nil];
     }
 }
 

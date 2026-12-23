@@ -4976,14 +4976,15 @@ function exportImage(){
 }
 
 function confirmExitApp(){
+    var mac = !!window.__EN10MacNative;
     openModal({
         title:'退出白板',
         content:'<div style="color:#333;font-size:14px;line-height:1.8;text-align:left">' +
-            '确定要关闭白板吗？关闭后当前页面会直接退出。<br>' +
+            (mac ? '确定要关闭白板吗？关闭后会完全退出程序。' : '确定要关闭白板吗？关闭后当前页面会直接退出。') + '<br>' +
             '<span style="color:#999;font-size:12.5px">未保存的板书会丢失，建议先「保存」或导出课件。</span></div>',
         actions:[
             { id:'cancel', label:'继续使用', type:'cancel' },
-            { id:'exit', label:'关闭页面', type:'confirm', callback:function(ov){
+            { id:'exit', label:mac ? '关闭白板' : '关闭页面', type:'confirm', callback:function(ov){
                 closeModal(ov);
                 doExitApp();
             }}
@@ -5009,6 +5010,35 @@ function doExitApp(){
 
 /* 尽力调用宿主提供的“关闭/退出”能力；成功返回 true */
 function callNativeExit(){
+    /* Mac 桌面壳：发给 en10Screen 桥（iframe 内外都可用），宿主调用 NSApp terminate 完全退出进程 */
+    try{
+        if(window.__EN10MacNative){
+            var macHandler = null;
+            try{
+                if(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.en10Screen){
+                    macHandler = window.webkit.messageHandlers.en10Screen;
+                }
+            }catch(e){}
+            try{
+                if(!macHandler && window.parent && window.parent !== window &&
+                   window.parent.webkit && window.parent.webkit.messageHandlers &&
+                   window.parent.webkit.messageHandlers.en10Screen){
+                    macHandler = window.parent.webkit.messageHandlers.en10Screen;
+                }
+            }catch(e){}
+            if(macHandler){
+                macHandler.postMessage({ action:'exit' });
+                return true;
+            }
+            try{
+                if(window.parent && window.parent !== window){
+                    window.parent.postMessage({ source:'en10-whiteboard', payload:{ action:'exit' } }, '*');
+                    return true;
+                }
+            }catch(e){}
+        }
+    }catch(e){}
+
     var names = ['AndroidBridge','Android','NativeBridge','JSBridge','easinote','EasiNote','EasiNoteApp','app','App','ReactNativeWebView'];
     var meths = ['closeApp','exitApp','finishApp','finish','exit','close','killApp','shutdown'];
     for(var i=0;i<names.length;i++){
