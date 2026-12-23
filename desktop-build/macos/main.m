@@ -171,6 +171,8 @@ static void EN10ActivateApp(void)
         [self.screenController stop];
     } else if ([action isEqualToString:@"restoreFullscreen"]) {
         [self.screenController enterNativeFullscreenIfNeeded];
+    } else if ([action isEqualToString:@"toggleFullscreen"]) {
+        if (self.window.isVisible) [self.window toggleFullScreen:nil];
     } else if ([action isEqualToString:@"exit"] || [action isEqualToString:@"quit"] ||
                [action isEqualToString:@"closeApp"]) {
         /* 左下角菜单「关闭白板」：真正结束后台进程，而不只是关掉/清空窗口 */

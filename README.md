@@ -7,7 +7,7 @@
 <p align="center"><b>让板书成为画面里唯一的主角</b></p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-10.4.0-2DC360">
+  <img alt="version" src="https://img.shields.io/badge/version-10.4.1-2DC360">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2C6BE0">
   <img alt="macOS" src="https://img.shields.io/badge/macOS-11%2B%20native-000000">
 </p>
@@ -22,7 +22,7 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 
 ### 仅支持macOS 
 
-到 [Releases](https://github.com/zxjzxj0010/ParkerEasiNote-mac/releases) 下载 `ParkerEasiNote-10.4.0.dmg`，拖进「应用程序」即可。
+到 [Releases](https://github.com/zxjzxj0010/ParkerEasiNote-mac/releases) 下载 `ParkerEasiNote-10.4.1.dmg`，拖进「应用程序」即可。
 
 - 要求 macOS 11 及以上，通用二进制（Apple Silicon / Intel）。
 - 安装包未签名 / 未公证；首次打开若被系统拦截，请到「系统设置 → 隐私与安全性」放行。
@@ -36,7 +36,7 @@ bash desktop-build/macos/build.sh
 
 ---
 
-## 此修改版本亮点（10.4.0）
+## 此修改版本亮点（10.4.1）
 
 - **屏幕批注模式（macOS）**：从欢迎页「屏幕批注」或黑板底栏「批注屏幕」进入；点画笔 / 橡皮自动开始批注，首次进入默认停在「停止并清屏」。
 - **常驻批注底栏**：画笔、橡皮、撤销、清空、停止并保留、停止并清屏、返回黑板；批注中和暂停时底栏都留在屏幕上。

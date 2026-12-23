@@ -200,7 +200,7 @@
         '</div>' +
         '<div class="set-hint">Key 只存在本机 localStorage。共享设备上建议用完清理；换服务商时记得同时改接口地址与模型名。</div>',
       actions:[
-        { id:'site', label:'打开发放平台', type:'cancel', callback:function(){
+        { id:'site', label:'打开开放平台', type:'cancel', callback:function(){
             try{ window.open(preset.site, '_blank', 'noopener'); }catch(e){}
         }},
         { id:'close', label:'知道了', type:'confirm' }

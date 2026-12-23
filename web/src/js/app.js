@@ -121,7 +121,8 @@ var zoomTimer = null, zoomPrev = 1;
 function askZoomApply(prev){
     var el = document.getElementById('zoom-confirm');
     if(!el){ return; }
-    zoomPrev = (typeof prev === 'number' && prev > 0) ? prev : 1;
+    /* 连续拖动时保留第一次调整前的缩放，取消时能一次回到原点 */
+    if(!zoomTimer) zoomPrev = (typeof prev === 'number' && prev > 0) ? prev : 1;
     el.classList.add('open');
     var secEl = el.querySelector('.zc-sec');
     var sec = 10;
@@ -150,6 +151,12 @@ function askZoomApply(prev){
 function revertZoom(){
     S.zoom = zoomPrev;
     try{ localStorage.setItem('easinote_zoom', String(S.zoom)); }catch(e){}
+    /* 设置面板还开着时，把滑杆和百分比读数一起拨回原值，避免 UI 与实际缩放脱节 */
+    var zr = document.getElementById('set-zoom');
+    var zv = document.getElementById('set-zoom-val');
+    var pct = Math.round((S.zoom || 1) * 100);
+    if(zr) zr.value = pct;
+    if(zv) zv.textContent = pct + '%';
     applyZoom();
     resizeCanvas();
     checkNarrow();
@@ -5129,6 +5136,7 @@ function exitPPT(){
 
 function showAbout(){
     if(window.EN10About){ window.EN10About.open(); return; }
+    var C = window.EN10_CONFIG || {};
     openModal({
         title:'',
         cls:'about-modal',
@@ -5141,8 +5149,8 @@ function showAbout(){
                 '<a class="about-link" href="https://parkerstudioxkissice.app.workbuddy.host/?sharecode=UZYO5WR4L6" target="_blank" rel="noopener">官方网站 https://parkerstudioxkissice.app.workbuddy.host/?sharecode=UZYO5WR4L6</a>' +
             '</div>' +
             '<div class="about-footer">' +
-                '<span>版本 10.0</span>' +
-                '<span>内核 10.0.0</span>' +
+                '<span>版本 ' + escapeHtml(C.version || '') + '</span>' +
+                '<span>内核 ' + escapeHtml(C.kernel || C.version || '') + '</span>' +
                 '<span>ParkerStudio</span>' +
             '</div>',
         actions:[{ id:'close', label:'确定', type:'confirm' }]
@@ -5167,9 +5175,9 @@ function showSettings(){
                     '<div class="set-row-top"><span>板书背景</span><b class="set-val" id="set-theme-val">' +
                         ({ 'default':'默认', black:'黑', white:'白' }[S.theme] || '默认') + '</b></div>' +
                     '<div class="theme-pick" id="set-theme">' +
-                        '<button data-t="default" class="tp' + (S.theme === 'default' ? ' on' : '') + '"><span class="tp-sw tp-def"></span>默认</button>' +
-                        '<button data-t="black" class="tp' + (S.theme === 'black' ? ' on' : '') + '"><span class="tp-sw tp-black"></span>黑</button>' +
-                        '<button data-t="white" class="tp' + (S.theme === 'white' ? ' on' : '') + '"><span class="tp-sw tp-white"></span>白</button>' +
+                        '<button data-t="default" class="theme-opt' + (S.theme === 'default' ? ' on' : '') + '"><span class="theme-sw theme-sw-def"></span>默认</button>' +
+                        '<button data-t="black" class="theme-opt' + (S.theme === 'black' ? ' on' : '') + '"><span class="theme-sw theme-sw-black"></span>黑</button>' +
+                        '<button data-t="white" class="theme-opt' + (S.theme === 'white' ? ' on' : '') + '"><span class="theme-sw theme-sw-white"></span>白</button>' +
                     '</div>' +
                 '</div>' +
                 '<div class="set-row col">' +
@@ -5216,7 +5224,7 @@ function showSettings(){
                     '<button class="set-btn" id="set-api">配置</button>' +
                 '</div>' +
                 '<div class="set-row">' +
-                    '<div class="set-label"><span>账户余额</span>' +
+                    '<div class="set-label"><span>API 余额</span>' +
                         '<span class="set-sub" id="set-balance-sub">未查询</span>' +
                     '</div>' +
                     '<button class="set-btn" id="set-balance">查询</button>' +
@@ -5234,12 +5242,12 @@ function showSettings(){
 
     /* ---- 板书背景 ---- */
     var themeVal = ov.querySelector('#set-theme-val');
-    ov.querySelectorAll('#set-theme .tp').forEach(function(btn){
+    ov.querySelectorAll('#set-theme .theme-opt').forEach(function(btn){
         btn.onclick = function(ev){
             ev.stopPropagation();
             var t = btn.getAttribute('data-t');
             setTheme(t);
-            ov.querySelectorAll('#set-theme .tp').forEach(function(b){ b.classList.remove('on'); });
+            ov.querySelectorAll('#set-theme .theme-opt').forEach(function(b){ b.classList.remove('on'); });
             btn.classList.add('on');
             themeVal.textContent = ({ 'default':'默认', black:'黑', white:'白' }[t] || '默认');
             toast('背景已切换为' + themeVal.textContent, 'fa-palette');
@@ -5346,6 +5354,12 @@ function showSettings(){
     });
 
     ov.querySelector('#set-full').onclick = function(){
+        /* Mac 桌面壳：切原生窗口全屏，比 WKWebView 里的网页全屏稳定；普通浏览器仍走 Fullscreen API */
+        if(window.EN10Screen && EN10Screen.isAvailable && EN10Screen.isAvailable()){
+            EN10Screen.toggleFullscreen();
+            toast('已切换全屏模式', 'fa-expand');
+            return;
+        }
         if(!document.fullscreenElement) document.documentElement.requestFullscreen().catch(function(){});
         else document.exitFullscreen();
     };

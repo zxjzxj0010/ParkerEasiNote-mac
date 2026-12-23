@@ -210,6 +210,8 @@
     },
     start: function(){ if(!active) beginAnnotation(); },
     stop: function(){ if(active) request('stop'); },
-    toggle: function(){ if(active) request('stop'); else beginAnnotation(); }
+    toggle: function(){ if(active) request('stop'); else beginAnnotation(); },
+    /* 原生黑板窗口全屏切换（设置 → 全屏模式） */
+    toggleFullscreen: function(){ send('toggleFullscreen'); }
   };
 })();

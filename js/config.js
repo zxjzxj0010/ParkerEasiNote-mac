@@ -6,8 +6,8 @@ window.EN10_CONFIG = {
   name: 'ParkerEasiNote10',
   shortName: 'ParkerEasiNote',
   cnName: '快捷白板',
-  version: '10.4.0',
-  kernel: '10.4.0',
+  version: '10.4.1',
+  kernel: '10.4.1',
   build: '2026.12.23',
   slogan: '让板书成为画面里唯一的主角',
   /* 关于页按钮 */

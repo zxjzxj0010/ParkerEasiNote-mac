@@ -1051,12 +1051,17 @@ body.camera-mode #tool-more,body.camera-mode #tool-ai{display:none!important}
 @keyframes slotIn{from{opacity:0;transform:scale(.8)}to{opacity:1;transform:none}}
 
 /* ---- 设置：背景选择 ---- */
+/* 注意：设置页按钮不能用 .tp / .tp-sw，那套类名属于画笔二级面板，会串样式 */
 .theme-pick{display:flex;gap:8px;margin-top:8px}
-.theme-pick .tp{flex:1;display:flex;align-items:center;gap:7px;height:38px;padding:0 10px;border-radius:10px;
-  border:1px solid #E3E7E5;background:#fff;font-size:12.5px;color:#333;cursor:pointer}
-.theme-pick .tp.on{border-color:#2DC360;background:#F2FBF5;color:#178043;font-weight:600}
-.tp-sw{width:16px;height:16px;border-radius:5px;border:1px solid rgba(0,0,0,.12);flex:0 0 auto}
-.tp-def{background:#0F261E}.tp-black{background:#000}.tp-white{background:#fff}
+.theme-pick .theme-opt{flex:1 1 0;min-width:0;display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;
+  height:40px;padding:0 12px;border-radius:11px;border:1px solid #E3E7E5;background:#fff;font-family:inherit;
+  font-size:13px;font-weight:500;color:#333;cursor:pointer;box-sizing:border-box;white-space:nowrap;
+  transition:border-color .18s,background .18s,box-shadow .18s,transform .12s}
+.theme-pick .theme-opt:hover{border-color:#c9d3cd;background:#fbfdfc}
+.theme-pick .theme-opt:active{transform:scale(.96)}
+.theme-pick .theme-opt.on{border-color:#2DC360;background:#F2FBF5;color:#178043;font-weight:700;box-shadow:0 0 0 2px rgba(45,195,96,.12)}
+.theme-sw{width:18px;height:18px;border-radius:6px;border:1px solid rgba(0,0,0,.14);flex:0 0 auto;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}
+.theme-sw-def{background:#0F261E}.theme-sw-black{background:#000}.theme-sw-white{background:#fff}
 
 /* ---- 设置：快捷功能 ---- */
 /* 以前 max-height:188 + overflow:auto 会把「理科/创作」两组裁掉，滚动条又细又难拖，

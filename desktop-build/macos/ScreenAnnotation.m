@@ -832,14 +832,17 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
    的鼠标事件而没有 NSTouch，就把它当普通单指针处理，不能直接丢掉。 */
 - (BOOL)shouldIgnoreTouchSynthesizedMouseEvent:(NSEvent *)event
 {
-    if (event.subtype != NSEventSubtypeTouch) return NO;
     CFTimeInterval now = CACurrentMediaTime();
-    BOOL recentDirect = (self.lastDirectTouchTime > 0.0 && now - self.lastDirectTouchTime < 0.18);
     EN10AnnoTouchGestureRecognizer *rec = self.touchRecognizer;
     /* activeKeys 仅在 0.5s 内确有直接触控活动时才算数，避免异常丢 touchesEnded 后永久丢掉鼠标事件 */
     BOOL directActive = (rec && rec.enabled && rec.activeKeys.count > 0 &&
                          self.lastDirectTouchTime > 0.0 && now - self.lastDirectTouchTime < 0.5);
-    return recentDirect || directActive;
+    /* 手指按在屏幕上期间，AppKit 合成的单指鼠标事件（subtype 可能是 0 也可能是 Touch）
+       全部忽略，统一交给直接触控路径，避免一笔画两遍；手指抬起后物理鼠标立刻恢复 */
+    if (directActive) return YES;
+    if (event.subtype != NSEventSubtypeTouch) return NO;
+    BOOL recentDirect = (self.lastDirectTouchTime > 0.0 && now - self.lastDirectTouchTime < 0.18);
+    return recentDirect;
 }
 
 - (BOOL)tabletPressureForEvent:(NSEvent *)event outValue:(CGFloat *)outValue
@@ -1054,10 +1057,10 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
     EN10AnnoPointerKind kind = (tablet && hasNative) ? EN10AnnoPointerPen : EN10AnnoPointerMouse;
     [self beginPointerWithID:@"mouse" point:point kind:kind contactSize:0.0
                   timestampMs:event.timestamp * 1000.0 pressure:nativePressure hasNativePressure:hasNative];
+    self.lastTouchMouseDownTime = CACurrentMediaTime();
     if (event.subtype == NSEventSubtypeTouch) {
         EN10AnnoPointerRec *rec = self.pointerRecs[@"mouse"];
         if (rec) rec.fromTouchMouse = YES;
-        self.lastTouchMouseDownTime = CACurrentMediaTime();
     }
 }
 
@@ -1074,7 +1077,14 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 
 - (void)mouseUp:(NSEvent *)event
 {
-    if ([self shouldIgnoreTouchSynthesizedMouseEvent:event]) return;
+    if ([self shouldIgnoreTouchSynthesizedMouseEvent:event]) {
+        /* 触控合成的抬起不能留下未收笔的 mouse 记录，否则下一笔鼠标会被 beginPointer 直接挡掉 */
+        if (self.pointerRecs[@"mouse"]) {
+            [self dropPointerRec:@"mouse"];
+            [self setNeedsDisplay:YES];
+        }
+        return;
+    }
     if (!self.pointerRecs[@"mouse"]) return;
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     [self endPointerWithID:@"mouse" point:point timestampMs:event.timestamp * 1000.0];
@@ -1084,9 +1094,12 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 
 - (NSPoint)pointForTouch:(NSTouch *)touch
 {
-    NSPoint norm = touch.normalizedPosition;
-    NSRect b = self.bounds;
-    return NSMakePoint(NSMinX(b) + norm.x * NSWidth(b), NSMinY(b) + norm.y * NSHeight(b));
+    /* macOS 27 直接触控：normalizedPosition 只对间接触控（触控板）有效，
+       对触控屏 / Sidecar / 虚拟 HID 触控屏调用会直接抛 NSTouch 内部断言；
+       直接用 locationInView:（文档明确只对 direct touch 有效）取视图坐标。 */
+    NSPoint p = [touch locationInView:self];
+    if (!isfinite(p.x) || !isfinite(p.y)) return NSZeroPoint;
+    return p;
 }
 
 - (NSPoint)centroidForPalmRec:(EN10AnnoPointerRec *)rec
@@ -1117,21 +1130,41 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
     /* 若系统先派发了合成鼠标事件、紧接着才送到 NSTouch（同一根手指），
        撤掉那笔尚未提交的合成鼠标墨迹，改由多指直接触控接管，避免画两笔 */
     EN10AnnoPointerRec *synth = self.pointerRecs[@"mouse"];
-    if (synth && synth.fromTouchMouse &&
-        CACurrentMediaTime() - self.lastTouchMouseDownTime < 0.16) {
-        [self dropPointerRec:@"mouse"];
-        [self setNeedsDisplay:YES];
+    NSPoint firstTouchPoint = NSZeroPoint;
+    BOOL hasFirstTouchPoint = NO;
+    for (NSTouch *touch in touches) {
+        if (EN10AnnoTouchKey(touch).length > 0) {
+            firstTouchPoint = [self pointForTouch:touch];
+            hasFirstTouchPoint = YES;
+            break;
+        }
+    }
+    if (synth && hasFirstTouchPoint) {
+        CFTimeInterval sinceMouseDown = CACurrentMediaTime() - self.lastTouchMouseDownTime;
+        CGFloat dx = synth.smoothX - firstTouchPoint.x;
+        CGFloat dy = synth.smoothY - firstTouchPoint.y;
+        BOOL nearTouch = (dx * dx + dy * dy) <= 60.0 * 60.0;
+        /* 同一根手指的合成鼠标事件可能先于 NSTouch 到达（subtype 不一定是 Touch），
+           只要刚按下且落点与手指重合，就撤掉那笔尚未提交的鼠标墨迹，改由触控接管 */
+        if (synth.fromTouchMouse || (sinceMouseDown >= 0.0 && sinceMouseDown < 0.35 && nearTouch)) {
+            [self dropPointerRec:@"mouse"];
+            [self setNeedsDisplay:YES];
+        }
     }
 
     NSMutableArray<NSString *> *newKeys = [NSMutableArray array];
     NSMutableDictionary<NSString *, NSValue *> *points = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSValue *> *normPoints = [NSMutableDictionary dictionary];
+    NSRect bounds = self.bounds;
+    CGFloat bw = MAX(1.0, NSWidth(bounds));
+    CGFloat bh = MAX(1.0, NSHeight(bounds));
     for (NSTouch *touch in touches) {
         NSString *key = EN10AnnoTouchKey(touch);
         if (key.length == 0 || self.touchKeyToRecKey[key] || self.pointerRecs[key]) continue;
         [newKeys addObject:key];
-        points[key] = [NSValue valueWithPoint:[self pointForTouch:touch]];
-        normPoints[key] = [NSValue valueWithPoint:touch.normalizedPosition];
+        NSPoint p = [self pointForTouch:touch];
+        points[key] = [NSValue valueWithPoint:p];
+        normPoints[key] = [NSValue valueWithPoint:NSMakePoint(p.x / bw, p.y / bh)];
     }
     if (newKeys.count == 0) return;
 
@@ -1252,6 +1285,14 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 - (BOOL)gestureRecognizer:(NSGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(NSTouch *)touch
 {
     return self.capturing;
+}
+
+- (BOOL)gestureRecognizer:(NSGestureRecognizer *)gestureRecognizer shouldAttemptToRecognizeWithEvent:(NSEvent *)event
+{
+    /* 触控识别器只负责 direct touch；鼠标 / 触控板 / 数位板事件流完全放行给 mouseDown/Dragged/Up，
+       避免自定义识别器参与鼠标事件流后占住 exclusive view 把后续鼠标拖拽吞掉 */
+    if (gestureRecognizer == self.touchRecognizer) return NO;
+    return YES;
 }
 
 - (void)keyDown:(NSEvent *)event
@@ -2923,6 +2964,10 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
     overlay.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                  NSWindowCollectionBehaviorFullScreenAuxiliary |
                                  NSWindowCollectionBehaviorStationary;
+    /* macOS 27.3+：3 指以上同时触控默认可能被系统手势先接管，批注层要自己拿到全部触点（手掌橡皮） */
+    if (@available(macOS 27.3, *)) {
+        overlay.disablesDirectTouchSystemGestures = YES;
+    }
     self.overlayWindow = overlay;
 
     EN10AnnoCanvasView *canvas = [[EN10AnnoCanvasView alloc] initWithFrame:NSMakeRect(0, 0, virtualFrame.size.width, virtualFrame.size.height)];
