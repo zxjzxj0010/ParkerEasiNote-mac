@@ -58,7 +58,7 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 | Web 构建 | 无。改完文件刷新即生效 |
 | 账号体系 | **无登录、无账号、无云同步**；数据全部留在本机 |
 | 首页 / 启动页 | 新建板书、屏幕批注、打开课件、打开文档、视频展台 5 个入口 + 最近板书（最多 100 条） |
-| 界面风格 | 黑板底栏与屏幕批注底栏均采用 iPad 式「液态玻璃」效果 |
+| 界面风格 | 黑板底栏与屏幕批注底栏均采用 iOS 26 式「液态玻璃」：黑板在 Chromium / 新版 WebKit 下用 SVG 位移贴图做真实折射，原生批注底栏在 macOS 26+ 直接用系统 `NSGlassEffectView`（与 iOS 26 同源），旧系统用 `NSVisualEffectView` + CoreGraphics 棱边玻璃 |
 | 存储 | 板书存档走 IndexedDB（自动保存最近 100 条），设置与单板快照走 `localStorage` |
 | 网络 | 默认零请求；仅「检查更新」「AI」「物理/化学实验外链」会联网，且都可不用 |
 | 版本 | 当前 `10.3.5`（本仓库在此基础上加入并完善 macOS 屏幕批注与液态玻璃底栏） |
@@ -69,7 +69,8 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 
 - 底栏新增「批注屏幕」入口，启动页（欢迎页）同步新增「屏幕批注」大按钮；
 - 批注层一比一复现黑板的多点触控与手掌橡皮：每指独立平滑 / 速度压力 / 补点 / 收笔，多指并行书写，第二根手指不误判手掌，手势橡皮阈值 / 自适应基线 / 橡皮宽度 / 圆环光标与黑板一致；橡皮二级面板提供「手势橡皮（笔模式可用）」开关与「触发灵敏度」滑杆；
-- 屏幕批注底栏与黑板底栏统一为 iPad 式液态玻璃：多层高光 / 折射 / 内缘渐变 + 背景模糊；
+- 屏幕批注底栏与黑板底栏统一为 iOS 26 式液态玻璃：黑板底栏在 Chrome / Edge 与新版 WebKit（macOS 26+ / iOS 26+ 的 Safari / WKWebView）下用 SVG `feDisplacementMap` 做真实背景折射（参考 [liquid-glass-web](https://github.com/xiaofangstudio/liquid-glass-web)），不支持的内核退回清透毛玻璃 + 棱边色散；原生批注底栏在 macOS 26+ 直接使用系统 `NSGlassEffectView`（`Regular` 深色外观 + `effectIsInteractive`，与 iOS 26 液态玻璃同源），旧系统用 `NSVisualEffectView` + CoreGraphics 绘制清透玻璃、棱边色散、底部内阴影，指示块 500ms 回弹、按压带果冻变形；
+- 点「停止并保留」/「停止并清屏」后，底栏绿色高亮会移动到刚按下的停止按钮上，再次点画笔 / 橡皮开始批注时回到工具高亮；
 - 停止批注拆成三个按钮：**停止并保留**、**停止并清屏**、**返回黑板**；批注过程与批注间歇期悬浮底栏都保留在屏幕上；
 - 删除账号登录入口；批注模式画笔默认红色 4px，笔锋与黑板一致；
 - 仅实现 macOS 版，不关注 Windows 兼容性。
@@ -109,6 +110,8 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 | 6 | 停止并清屏 | 停止批注并清除全部墨迹，不返回黑板 |
 | 7 | 返回黑板 | 停止批注、清屏并回到黑板窗口 |
 
+> 高亮规则：批注中高亮跟随当前工具（画笔 / 橡皮）；点击「停止并保留」或「停止并清屏」后，绿色指示块滑到对应的停止按钮上，不再停在画笔上；再次点击画笔 / 橡皮开始批注时高亮回到工具。
+
 两个二级面板均支持右上角图钉固定到屏幕、拖动、`×` 关闭：
 
 - **画笔面板**：8 色色块、粗细 1–24px 滑杆；
@@ -132,8 +135,10 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 
 ### 液态玻璃底栏
 
-- **黑板底栏**（`css/app.css`、`css/components.css`）：`backdrop-filter: blur(24px) saturate(190%) brightness(1.06)` 叠加镜面高光、右下冷色折射、竖向透光渐变、外缘亮边与内缩高光；深色自适应（`body.bar-dark`）保留同款玻璃分层而不压回纯色；紧凑底栏、白底主题、文档 / PPT 缩放均兼容；
-- **屏幕批注底栏**（`ScreenAnnotation.m`）：原生 `NSVisualEffectView` 提供背景模糊，CoreGraphics 绘制液态玻璃胶囊与绿色玻璃指示块，悬停 / 按下按钮为半透明玻璃药丸。
+参考 [xiaofangstudio/liquid-glass-web](https://github.com/xiaofangstudio/liquid-glass-web) 的 iOS 26 折射方案实现：
+
+- **黑板底栏**（`js/features/liquid-glass.js` + `css/app.css` + `css/components.css`）：在 Chrome / Edge 与新版 WebKit（macOS 26+ 的 Safari / WKWebView）下，用内缩圆角矩形 SDF 生成 R/G 位移贴图，通过 SVG `feDisplacementMap` + `backdrop-filter: url(#lg-toolbar-filter) blur(.25px) contrast(1.2) brightness(1.05) saturate(1.1)` 对背后的画面做真实折射，再叠 `rgba(255,255,255,.08)` 薄染色、底部内阴影与棱边亮线；指针划过带柔光（体积光），按钮按下 `scale(1.06,.92)` 果冻按压；底栏尺寸变化时 `ResizeObserver` 自动重建位移贴图。不支持 `backdrop-filter: url()` 的旧内核自动降级为清透毛玻璃 + 棱边色散，深色自适应（`body.bar-dark`）保留深色染色保证白底可读；
+- **屏幕批注底栏**（`ScreenAnnotation.m`）：macOS 26+ 直接用 AppKit 的 `NSGlassEffectView`（`NSGlassEffectViewStyleRegular`、深色外观、`effectIsInteractive = YES`）获得与 iOS 26 同源的真实折射、悬停响应；旧系统退回 `NSVisualEffectView` + CoreGraphics 自绘清透玻璃胶囊（白色薄染色、左青右粉棱边色散、顶部镜面高光、底部内阴影、1px 亮边）。两种路径共用绿色玻璃指示块：切换使用 500ms 弹簧回弹（`1 − e^(−5t)·cos(9t)`），按钮按压带果冻变形与柔光；停止后高亮停在刚按下的停止按钮上。
 
 ---
 
@@ -187,7 +192,7 @@ bash desktop-build/macos/build.sh
 | 模块 | 能力 |
 | --- | --- |
 | **板书** | 压感笔锋、手势橡皮、多点并行书写、套索选择 / 移动 / 缩放 / 复制 / 删除（元素级）、28 种形状、多页、目录缩略图、撤销（最多 60 步）、背景三色（默认 / 黑 / 白） |
-| **屏幕批注（macOS）** | 全屏透明批注层、常驻悬浮底栏、画笔 / 橡皮二级面板、手势橡皮与灵敏度、撤销 / 清空、三态停止、液态玻璃底栏 |
+| **屏幕批注（macOS）** | 全屏透明批注层、常驻悬浮底栏、画笔 / 橡皮二级面板、手势橡皮与灵敏度、撤销 / 清空、三态停止（停止后高亮落到停止按钮）、液态玻璃底栏 |
 | **启动页** | 新建板书 / 屏幕批注 / 打开课件 / 打开文档 / 视频展台 + 最近板书 100 条（无登录） |
 | **屏幕** | 视频展台（缩放、平移、双指捏合、冻结、拍照入新页、多摄像头选择）、当前页导出 PNG |
 | **文件** | 打开 `.pptx` / `.docx` / `.pdf` / 图片 / `.txt` / `.md`；PPT 与 PDF 可直接圈画（PDF 追加页），Word 分页阅读并可批注，PPT 音视频使用自绘控件播放 |
@@ -269,7 +274,7 @@ bash desktop-build/macos/build.sh
 
 - `main.m`：AppKit 窗口（默认 1280×800，最小 800×600）+ `WKWebView` 加载 `web/index.html`；`en10Screen` messageHandler 接收页面指令，`onActiveChange` 回传状态；
 - `ScreenAnnotation.m`：
-  - 全屏透明 `NSPanel` 覆盖层 + 常驻悬浮 `NSPanel` 底栏（`NSVisualEffectView` + 自绘液态玻璃）；
+  - 全屏透明 `NSPanel` 覆盖层 + 常驻悬浮 `NSPanel` 底栏（macOS 26+ 用系统 `NSGlassEffectView`，旧系统 `NSVisualEffectView` + 自绘液态玻璃）；
   - `EN10AnnoCanvasView`：笔迹 / 橡皮丝带绘制、快照栈、圆环光标、统一 pointer 记录与多点输入；
   - `EN10AnnoTouchGestureRecognizer`：只接收 `NSTouchTypeMaskDirect` 的 `NSGestureRecognizer` 子类，处理触控屏 / Sidecar 的多指与手掌聚簇；鼠标 / 数位板保持 mouse / tablet 事件路径；
   - 手势橡皮控制器：与黑板 JS 同款阈值、基线、宽度公式和持久化开关；
@@ -298,6 +303,7 @@ ParkerEasiNote-mac/
 │   ├── app.js                  内核（画布、笔迹、手势、撤销、文件、模式）
 │   └── features/
 │       ├── screen-annotate.js  屏幕批注 Web 桥接（Mac）
+│       ├── liquid-glass.js     iOS 26 液态玻璃底栏（SVG 位移折射）
 │       ├── archive.js          启动页 + 板书存档（IndexedDB，最近 100 条）
 │       ├── toolbar.js          底栏快捷位（最多 5 个）
 │       ├── tiles.js            「更多」二级分组菜单（6 组 23 项）

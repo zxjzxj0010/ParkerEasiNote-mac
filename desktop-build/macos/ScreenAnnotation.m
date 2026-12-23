@@ -438,6 +438,7 @@ typedef NS_ENUM(NSInteger, EN10AnnoPointerKind) {
 @property (nonatomic, weak, readwrite, nullable) NSWindow *mainWindow;
 @property (nonatomic, assign, readwrite, getter=isActive) BOOL active;
 @property (nonatomic, assign) BOOL capturing;
+@property (nonatomic, assign) NSInteger activeStopKind;
 @property (nonatomic, assign) EN10AnnoTool selectedTool;
 @property (nonatomic, assign) NSInteger penColorIndex;
 @property (nonatomic, assign) CGFloat penWidth;
@@ -1386,109 +1387,137 @@ static CGFloat EN10AnnoToolbarWidth(void)
 
 static void EN10AnnoDrawLiquidGlassCapsule(CGContextRef cg, NSRect bounds, CGFloat radius)
 {
+    /* iOS 26 液态玻璃（参考 xiaofangstudio/liquid-glass-web）：
+       清透玻璃体（tint ≈ 0.08）+ 棱边色散 + 高光内缘 + 底部内阴影，
+       避免大块灰色渐变把后面的屏幕内容糊住。 */
     CGRect r = NSRectToCGRect(NSInsetRect(bounds, 0.5, 0.5));
     CGFloat rr = MAX(2.0, radius - 0.5);
     CGPathRef capsule = CGPathCreateWithRoundedRect(r, rr, rr, NULL);
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGFloat twoLocs[2] = {0.0, 1.0};
+    CGFloat H = CGRectGetHeight(r);
 
     CGContextSaveGState(cg);
     CGContextAddPath(cg, capsule);
     CGContextClip(cg);
 
-    /* 1) 玻璃体：上亮下暗再回亮，模拟光穿过厚玻璃 */
+    /* 1) 清透主体：极薄白色染色 + 轻微竖向透光，不遮住背后桌面 */
+    CGContextSetFillColorWithColor(cg, EN10AnnoWhite(0.06).CGColor);
+    CGContextFillRect(cg, r);
+
     NSArray *bodyColors = @[
-        (id)EN10AnnoWhite(0.24).CGColor,
-        (id)EN10AnnoWhite(0.075).CGColor,
-        (id)EN10AnnoWhite(0.04).CGColor,
-        (id)EN10AnnoWhite(0.14).CGColor
+        (id)EN10AnnoWhite(0.15).CGColor,
+        (id)EN10AnnoWhite(0.02).CGColor,
+        (id)EN10AnnoWhite(0.0).CGColor,
+        (id)EN10AnnoWhite(0.05).CGColor
     ];
-    CGFloat bodyLocs[4] = {0.0, 0.34, 0.66, 1.0};
+    CGFloat bodyLocs[4] = {0.0, 0.22, 0.68, 1.0};
     CGGradientRef bodyGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bodyColors, bodyLocs);
     CGContextDrawLinearGradient(cg, bodyGrad,
                                 CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
                                 CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
     CGGradientRelease(bodyGrad);
 
-    /* 2) 左上镜面高光 */
-    NSArray *specColors = @[(id)EN10AnnoWhite(0.48).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
-    CGGradientRef specGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)specColors, twoLocs);
-    CGContextSaveGState(cg);
-    CGContextTranslateCTM(cg, CGRectGetMinX(r) + CGRectGetWidth(r) * 0.24, CGRectGetMaxY(r) + 4.0);
-    CGContextScaleCTM(cg, 1.0, 0.46);
-    CGContextDrawRadialGradient(cg, specGrad, CGPointZero, 0.0, CGPointZero,
-                                CGRectGetWidth(r) * 0.46, 0);
-    CGContextRestoreGState(cg);
-    CGGradientRelease(specGrad);
-
-    /* 3) 右下冷色折射 */
-    NSColor *cyan = [NSColor colorWithSRGBRed:0.62 green:0.90 blue:1.0 alpha:0.18];
-    NSArray *coolColors = @[(id)cyan.CGColor, (id)EN10AnnoWhite(0.0).CGColor];
-    CGGradientRef coolGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)coolColors, twoLocs);
-    CGContextSaveGState(cg);
-    CGContextTranslateCTM(cg, CGRectGetMaxX(r) - CGRectGetWidth(r) * 0.12, CGRectGetMinY(r) - 6.0);
-    CGContextScaleCTM(cg, 1.0, 0.60);
-    CGContextDrawRadialGradient(cg, coolGrad, CGPointZero, 0.0, CGPointZero,
-                                CGRectGetWidth(r) * 0.42, 0);
-    CGContextRestoreGState(cg);
-    CGGradientRelease(coolGrad);
-
-    /* 4) 顶部窄条高光 + 底部内反射 */
-    NSArray *sheenColors = @[(id)EN10AnnoWhite(0.48).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
+    /* 2) 顶部窄条镜面高光（沿棱边，而不是整块泛白） */
+    NSArray *sheenColors = @[(id)EN10AnnoWhite(0.30).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
     CGGradientRef sheen = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)sheenColors, twoLocs);
     CGContextSaveGState(cg);
     CGContextSetBlendMode(cg, kCGBlendModeScreen);
     CGContextDrawLinearGradient(cg, sheen,
                                 CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
-                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r) - 14.0), 0);
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r) - 12.0), 0);
     CGContextRestoreGState(cg);
     CGGradientRelease(sheen);
 
-    NSArray *bottomColors = @[(id)EN10AnnoWhite(0.0).CGColor, (id)EN10AnnoWhite(0.20).CGColor];
-    CGFloat bottomLocs[2] = {0.0, 1.0};
-    CGGradientRef bottom = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bottomColors, bottomLocs);
-    CGContextDrawLinearGradient(cg, bottom,
-                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r) + 13.0),
+    /* 3) 底部内阴影：对应 reference 的 inset 0 -10px 25px rgba(0,0,0,.15) */
+    CGFloat shadeH = MIN(24.0, H * 0.44);
+    NSArray *shadeColors = @[
+        (id)EN10AnnoRGBA(0, 0, 0, 0.0).CGColor,
+        (id)EN10AnnoRGBA(0, 0, 0, 0.19).CGColor
+    ];
+    CGGradientRef shade = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)shadeColors, twoLocs);
+    CGContextDrawLinearGradient(cg, shade,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r) + shadeH),
                                 CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
-    CGGradientRelease(bottom);
+    CGGradientRelease(shade);
+
+    /* 4) 圆角端部的镜面反光（左右各一小片，像玻璃棱边聚光） */
+    NSArray *lensColors = @[(id)EN10AnnoWhite(0.26).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
+    CGGradientRef lensGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)lensColors, twoLocs);
+    CGContextSaveGState(cg);
+    CGContextTranslateCTM(cg, CGRectGetMinX(r) + H * 0.34, CGRectGetMaxY(r) - H * 0.22);
+    CGContextScaleCTM(cg, 1.0, 0.55);
+    CGContextDrawRadialGradient(cg, lensGrad, CGPointZero, 0.0, CGPointZero, H * 0.52, 0);
+    CGContextRestoreGState(cg);
+    CGContextSaveGState(cg);
+    CGContextTranslateCTM(cg, CGRectGetMaxX(r) - H * 0.34, CGRectGetMaxY(r) - H * 0.22);
+    CGContextScaleCTM(cg, 1.0, 0.55);
+    CGContextDrawRadialGradient(cg, lensGrad, CGPointZero, 0.0, CGPointZero, H * 0.52, 0);
+    CGContextRestoreGState(cg);
+    CGGradientRelease(lensGrad);
+
+    /* 5) 棱边色散：左端偏青、右端偏暖粉，仅 3px 宽，模拟折射分光 */
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, capsule);
+    CGContextSetLineWidth(cg, 3.2);
+    CGContextReplacePathWithStrokedPath(cg);
+    CGContextClip(cg);
+    NSArray *dispColors = @[
+        (id)EN10AnnoRGBA(120, 218, 255, 0.30).CGColor,
+        (id)EN10AnnoRGBA(120, 218, 255, 0.10).CGColor,
+        (id)EN10AnnoWhite(0.0).CGColor,
+        (id)EN10AnnoRGBA(255, 150, 224, 0.08).CGColor,
+        (id)EN10AnnoRGBA(255, 150, 224, 0.26).CGColor
+    ];
+    CGFloat dispLocs[5] = {0.0, 0.12, 0.38, 0.82, 1.0};
+    CGGradientRef dispGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)dispColors, dispLocs);
+    CGContextSetBlendMode(cg, kCGBlendModeScreen);
+    CGContextDrawLinearGradient(cg, dispGrad,
+                                CGPointMake(CGRectGetMinX(r), CGRectGetMidY(r)),
+                                CGPointMake(CGRectGetMaxX(r), CGRectGetMidY(r)), 0);
+    CGGradientRelease(dispGrad);
+    CGContextRestoreGState(cg);
+
+    /* 6) 棱边高光内缘：顶部最亮，腰线收暗，底部留一道反光 */
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, capsule);
+    CGContextSetLineWidth(cg, 2.4);
+    CGContextReplacePathWithStrokedPath(cg);
+    CGContextClip(cg);
+    NSArray *innerRimColors = @[
+        (id)EN10AnnoWhite(0.58).CGColor,
+        (id)EN10AnnoWhite(0.16).CGColor,
+        (id)EN10AnnoWhite(0.06).CGColor,
+        (id)EN10AnnoWhite(0.24).CGColor
+    ];
+    CGFloat innerRimLocs[4] = {0.0, 0.26, 0.70, 1.0};
+    CGGradientRef innerRim = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)innerRimColors, innerRimLocs);
+    CGContextDrawLinearGradient(cg, innerRim,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
+    CGGradientRelease(innerRim);
+    CGContextRestoreGState(cg);
 
     CGContextRestoreGState(cg);
 
-    /* 5) 外缘 1.4px 渐变描边：顶部最亮，腰线收暗，底缘再提一点 */
+    /* 7) 外缘 1px 亮边：清晰勾出玻璃胶囊轮廓 */
     CGContextSaveGState(cg);
     CGContextAddPath(cg, capsule);
-    CGContextSetLineWidth(cg, 1.4);
+    CGContextSetLineWidth(cg, 1.0);
     CGContextReplacePathWithStrokedPath(cg);
     CGContextClip(cg);
     NSArray *rimColors = @[
-        (id)EN10AnnoWhite(0.80).CGColor,
-        (id)EN10AnnoWhite(0.22).CGColor,
-        (id)EN10AnnoWhite(0.15).CGColor,
-        (id)EN10AnnoWhite(0.42).CGColor
+        (id)EN10AnnoWhite(0.86).CGColor,
+        (id)EN10AnnoWhite(0.30).CGColor,
+        (id)EN10AnnoWhite(0.16).CGColor,
+        (id)EN10AnnoWhite(0.40).CGColor
     ];
-    CGFloat rimLocs[4] = {0.0, 0.30, 0.70, 1.0};
+    CGFloat rimLocs[4] = {0.0, 0.30, 0.72, 1.0};
     CGGradientRef rim = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)rimColors, rimLocs);
     CGContextDrawLinearGradient(cg, rim,
                                 CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
                                 CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
     CGGradientRelease(rim);
-    CGContextRestoreGState(cg);
-
-    /* 6) 内缩 2px 细高光 */
-    CGContextSaveGState(cg);
-    CGRect ir = CGRectInset(r, 2.0, 2.0);
-    CGPathRef inner = CGPathCreateWithRoundedRect(ir, MAX(2.0, rr - 2.0), MAX(2.0, rr - 2.0), NULL);
-    CGContextAddPath(cg, inner);
-    CGContextSetLineWidth(cg, 1.0);
-    CGContextReplacePathWithStrokedPath(cg);
-    CGContextClip(cg);
-    NSArray *innerColors = @[(id)EN10AnnoWhite(0.30).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
-    CGGradientRef innerGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)innerColors, twoLocs);
-    CGContextDrawLinearGradient(cg, innerGrad,
-                                CGPointMake(CGRectGetMidX(ir), CGRectGetMaxY(ir)),
-                                CGPointMake(CGRectGetMidX(ir), CGRectGetMidY(ir)), 0);
-    CGGradientRelease(innerGrad);
-    CGPathRelease(inner);
     CGContextRestoreGState(cg);
 
     CGPathRelease(capsule);
@@ -1507,7 +1536,7 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     CGContextSaveGState(cg);
     CGContextSetShadowWithColor(cg, CGSizeMake(0.0, -3.0), 9.0,
                                 EN10AnnoRGBA(45, 195, 96, 0.42).CGColor);
-    CGContextSetFillColorWithColor(cg, EN10AnnoRGBA(45, 195, 96, 0.96).CGColor);
+    CGContextSetFillColorWithColor(cg, EN10AnnoRGBA(45, 195, 96, 0.92).CGColor);
     CGContextAddPath(cg, path);
     CGContextFillPath(cg);
     CGContextRestoreGState(cg);
@@ -1517,9 +1546,9 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     CGContextClip(cg);
 
     NSArray *bodyColors = @[
-        (id)EN10AnnoRGBA(104, 236, 148, 0.98).CGColor,
-        (id)EN10AnnoRGBA(45, 195, 96, 0.98).CGColor,
-        (id)EN10AnnoRGBA(27, 160, 76, 0.98).CGColor
+        (id)EN10AnnoRGBA(112, 240, 156, 0.95).CGColor,
+        (id)EN10AnnoRGBA(45, 195, 96, 0.93).CGColor,
+        (id)EN10AnnoRGBA(27, 160, 76, 0.95).CGColor
     ];
     CGFloat bodyLocs[3] = {0.0, 0.46, 1.0};
     CGGradientRef body = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bodyColors, bodyLocs);
@@ -1574,9 +1603,12 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
 @property (nonatomic, strong) NSArray<EN10AnnoTBItem *> *items;
 @property (nonatomic, assign) NSInteger hoveredIndex;
 @property (nonatomic, assign) NSInteger pressedIndex;
+@property (nonatomic, assign) BOOL usesNativeGlass;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
 @property (nonatomic, assign) CGFloat indicatorX;
 @property (nonatomic, assign) CGFloat indicatorTargetX;
+@property (nonatomic, assign) CGFloat indicatorStartX;
+@property (nonatomic, assign) CFTimeInterval indicatorAnimStart;
 @property (nonatomic, assign) BOOL indicatorReady;
 @property (nonatomic, strong) NSTimer *indicatorTimer;
 - (NSSize)preferredSize;
@@ -1631,12 +1663,16 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
 
 - (void)indicatorTick:(NSTimer *)timer
 {
-    CGFloat delta = self.indicatorTargetX - self.indicatorX;
-    if (fabs(delta) < 0.4) {
+    /* 与 liquid-glass-web 同款 500ms 回弹：1 - exp(-5t) cos(9t) */
+    CGFloat duration = 0.5;
+    CGFloat t = (CGFloat)((CACurrentMediaTime() - self.indicatorAnimStart) / duration);
+    if (t >= 1.0) {
         self.indicatorX = self.indicatorTargetX;
         [self stopIndicatorTimer];
     } else {
-        self.indicatorX += delta * 0.26;
+        if (t < 0.0) t = 0.0;
+        CGFloat eased = 1.0 - exp(-5.0 * t) * cos(9.0 * t);
+        self.indicatorX = self.indicatorStartX + (self.indicatorTargetX - self.indicatorStartX) * eased;
     }
     [self setNeedsDisplay:YES];
 }
@@ -1695,22 +1731,34 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
         [self addToolTipRect:item.rect owner:self userData:(__bridge void *)item];
     }
 
-    /* 绿色指示块跟随当前工具（画笔 / 橡皮） */
+    /* 绿色指示块跟随当前高亮项：通常为画笔 / 橡皮，停止后停在被按下的停止按钮 */
     CGFloat targetX = 0;
     for (EN10AnnoTBItem *item in items) {
-        BOOL active = (item.kind == EN10AnnoTBItemPen && !self.controller.eraserSelected) ||
-                      (item.kind == EN10AnnoTBItemEraser && self.controller.eraserSelected);
-        if (active) { targetX = item.rect.origin.x; break; }
+        if ([self isItemActive:item]) { targetX = item.rect.origin.x; break; }
     }
     if (!self.indicatorReady) {
         self.indicatorReady = YES;
         self.indicatorX = targetX;
         self.indicatorTargetX = targetX;
     } else if (fabs(targetX - self.indicatorTargetX) > 0.1) {
+        self.indicatorStartX = self.indicatorX;
         self.indicatorTargetX = targetX;
+        self.indicatorAnimStart = CACurrentMediaTime();
         [self startIndicatorTimer];
     }
     [self setNeedsDisplay:YES];
+}
+
+- (BOOL)isItemActive:(EN10AnnoTBItem *)item
+{
+    NSInteger stopKind = self.controller.activeStopKind;
+    if (stopKind == (NSInteger)EN10AnnoTBItemStopKeep ||
+        stopKind == (NSInteger)EN10AnnoTBItemStopClear) {
+        return item.kind == (EN10AnnoTBItemKind)stopKind;
+    }
+    if (item.kind == EN10AnnoTBItemPen) return !self.controller.eraserSelected;
+    if (item.kind == EN10AnnoTBItemEraser) return self.controller.eraserSelected;
+    return NO;
 }
 
 - (NSInteger)indexAtPoint:(NSPoint)point
@@ -1834,17 +1882,33 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
 {
     BOOL hovered = (self.hoveredIndex == (NSInteger)index);
     BOOL pressed = (self.pressedIndex == (NSInteger)index);
-    BOOL active = (item.kind == EN10AnnoTBItemPen && !self.controller.eraserSelected) ||
-                  (item.kind == EN10AnnoTBItemEraser && self.controller.eraserSelected);
+    BOOL active = [self isItemActive:item];
 
     NSRect rect = item.rect;
+    CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
+    if (ctx && pressed && item.enabled) {
+        /* iOS 26 果冻按压：横向略张开、纵向压扁，松手回弹 */
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, NSMidX(rect), NSMidY(rect));
+        CGContextScaleCTM(ctx, 1.055, 0.925);
+        CGContextTranslateCTM(ctx, -NSMidX(rect), -NSMidY(rect));
+    }
+
     if (!active && item.enabled && (pressed || hovered)) {
         NSRect pill = NSInsetRect(rect, 1.0, 0.0);
         NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pill
                                                                  xRadius:kAnnoToolItemH / 2.0
                                                                  yRadius:kAnnoToolItemH / 2.0];
-        [pressed ? EN10AnnoWhite(0.18) : EN10AnnoWhite(0.09) setFill];
-        [pillPath fill];
+        if (ctx && pressed) {
+            CGContextSaveGState(ctx);
+            CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, -1.5), 8.0, EN10AnnoWhite(0.28).CGColor);
+            [EN10AnnoWhite(0.20) setFill];
+            [pillPath fill];
+            CGContextRestoreGState(ctx);
+        } else {
+            [EN10AnnoWhite(0.09) setFill];
+            [pillPath fill];
+        }
         if (hovered) {
             [EN10AnnoWhite(0.16) setStroke];
             pillPath.lineWidth = 1.0;
@@ -1863,6 +1927,10 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     EN10AnnoDrawIcon(item.icon, iconRect, color, 18.0);
     EN10AnnoDrawText(item.label, labelRect, [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular],
                      color, NSTextAlignmentCenter, 0.0);
+
+    if (ctx && pressed && item.enabled) {
+        CGContextRestoreGState(ctx);
+    }
 }
 
 - (void)drawRect:(NSRect)dirtyRect
@@ -1871,8 +1939,10 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     CGContextRef cg = [NSGraphicsContext currentContext].CGContext;
     if (!cg) return;
 
-    /* iPad 液态玻璃胶囊：折射高光 + 渐变内缘 */
-    EN10AnnoDrawLiquidGlassCapsule(cg, self.bounds, kAnnoToolbarCorner);
+    /* 旧系统用自绘液态玻璃胶囊；macOS 26+ 由系统 NSGlassEffectView 提供真实折射 */
+    if (!self.usesNativeGlass) {
+        EN10AnnoDrawLiquidGlassCapsule(cg, self.bounds, kAnnoToolbarCorner);
+    }
 
     /* 玻璃质感绿色指示块（在按钮下面） */
     if (self.indicatorReady) {
@@ -2591,23 +2661,45 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
                                NSWindowCollectionBehaviorStationary;
     self.toolbarPanel = panel;
 
-    NSVisualEffectView *effect = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, toolbarSize.width, toolbarSize.height)];
-    effect.material = NSVisualEffectMaterialHUDWindow;
-    effect.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    effect.state = NSVisualEffectStateActive;
-    effect.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    effect.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    effect.wantsLayer = YES;
-    effect.layer.cornerRadius = kAnnoToolbarCorner;
-    effect.layer.masksToBounds = YES;
-    /* 只留很薄的一层冷色底，让上面的液态玻璃高光 / 折射层透出背后的屏幕内容 */
-    effect.layer.backgroundColor = EN10AnnoRGBA(20, 32, 42, 0.24).CGColor;
-
-    EN10AnnoToolbarView *toolbarView = [[EN10AnnoToolbarView alloc] initWithFrame:effect.bounds];
+    NSRect toolbarBounds = NSMakeRect(0, 0, toolbarSize.width, toolbarSize.height);
+    EN10AnnoToolbarView *toolbarView = [[EN10AnnoToolbarView alloc] initWithFrame:toolbarBounds];
     toolbarView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     toolbarView.controller = self;
-    [effect addSubview:toolbarView];
-    panel.contentView = effect;
+
+    /* macOS 26+ 直接用系统的 Liquid Glass（和 iOS 26 同源）；旧系统退回
+       NSVisualEffectView + 自绘清透玻璃胶囊（棱边色散 / 内阴影 / 高光）。 */
+    NSView *glassBackdrop = nil;
+    BOOL nativeGlass = NO;
+    if (@available(macOS 26.0, *)) {
+        NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:toolbarBounds];
+        glass.style = NSGlassEffectViewStyleRegular;
+        glass.cornerRadius = kAnnoToolbarCorner;
+        /* 固定深色外观，白底也能看清白色图标；同时保留系统液态玻璃折射 */
+        glass.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        if (@available(macOS 27.0, *)) {
+            glass.effectIsInteractive = YES;
+        }
+        glass.contentView = toolbarView;
+        glassBackdrop = glass;
+        nativeGlass = YES;
+    } else {
+        NSVisualEffectView *effect = [[NSVisualEffectView alloc] initWithFrame:toolbarBounds];
+        effect.material = NSVisualEffectMaterialHUDWindow;
+        effect.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        effect.state = NSVisualEffectStateActive;
+        effect.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        effect.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        effect.wantsLayer = YES;
+        effect.layer.cornerRadius = kAnnoToolbarCorner;
+        effect.layer.masksToBounds = YES;
+        /* 只留极薄一层冷色底，让自绘玻璃与背后的屏幕内容透出来 */
+        effect.layer.backgroundColor = EN10AnnoRGBA(12, 18, 24, 0.10).CGColor;
+        [effect addSubview:toolbarView];
+        glassBackdrop = effect;
+    }
+    toolbarView.usesNativeGlass = nativeGlass;
+    panel.contentView = glassBackdrop;
     self.toolbarView = toolbarView;
 
     /* 3) 二级面板（画笔 / 橡皮），按需显示 */
@@ -2648,6 +2740,7 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
 
     self.active = YES;
     self.capturing = NO; /* 待批注：点笔后自动开始批注 */
+    self.activeStopKind = 0;
     self.selectedTool = EN10AnnoToolPen;
     self.penColorIndex = kAnnoDefaultColorIndex; /* 批注模式笔默认红色 */
     self.penWidth = 4.0;
@@ -2686,6 +2779,7 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
     if (!self.active) return;
     self.active = NO;
     self.capturing = NO;
+    self.activeStopKind = 0;
 
     [self saveToolbarPosition];
     [self closeSecondaryPanel];
@@ -2759,6 +2853,7 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
 {
     if (!self.active || self.capturing) return;
     self.capturing = YES;
+    self.activeStopKind = 0;
     self.canvasView.capturing = YES;
     self.overlayWindow.ignoresMouseEvents = NO;
     [NSApp activateIgnoringOtherApps:YES];
@@ -2871,12 +2966,15 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
 - (void)toolbarStopKeep
 {
     if (!self.active) return;
+    /* 停止后高亮跟着落到刚按下的停止按钮上，而不是继续停在画笔 */
+    self.activeStopKind = (NSInteger)EN10AnnoTBItemStopKeep;
     [self pauseCapturing];
 }
 
 - (void)toolbarStopClear
 {
     if (!self.active) return;
+    self.activeStopKind = (NSInteger)EN10AnnoTBItemStopClear;
     [self closeSecondaryPanel];
     [self.canvasView clearInkAndHistory];
     [self pauseCapturing];
