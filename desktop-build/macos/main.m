@@ -10,6 +10,20 @@
 
 #import "ScreenAnnotation.h"
 
+static void EN10ActivateApp(void)
+{
+    NSRunningApplication *current = [NSRunningApplication currentApplication];
+    if (current) {
+        [current activateWithOptions:(NSApplicationActivateAllWindows |
+                                      NSApplicationActivateIgnoringOtherApps)];
+    }
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
 @interface EN10AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate>
 @property (strong) NSWindow *window;
 @property (strong) WKWebView *webView;
@@ -48,6 +62,9 @@
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note
 {
+    /* 白板在屏幕批注 / 全屏切换时会临时收起主窗口，绝不能让系统的自动终止机制把进程收走 */
+    [[NSProcessInfo processInfo] disableAutomaticTermination:@"ParkerEasiNote 屏幕批注期间保持运行"];
+    [[NSProcessInfo processInfo] disableSuddenTermination];
     [self installMenu];
 
     NSRect frame = NSMakeRect(0, 0, 1280, 800);
@@ -97,7 +114,7 @@
     [self.webView loadFileURL:url allowingReadAccessToURL:[url URLByDeletingLastPathComponent]];
 
     [self.window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    EN10ActivateApp();
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note
@@ -108,8 +125,8 @@
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender
 {
-    /* 屏幕批注进行中关掉黑板窗口，悬浮工具栏还要留在屏幕上，应用不能跟着退出 */
-    return !(self.screenController.isActive);
+    /* 关掉黑板窗口不退出：屏幕批注 / 全屏切换期间窗口可能短暂全部隐藏，之后还要回来 */
+    return NO;
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag
@@ -118,7 +135,7 @@
     if (!self.window.isVisible) {
         [self.window makeKeyAndOrderFront:nil];
     }
-    [NSApp activateIgnoringOtherApps:YES];
+    EN10ActivateApp();
     if (self.screenController.isActive) {
         [self.screenController enterPassthrough];
         [self notifyWebScreenActive:YES];
@@ -151,6 +168,8 @@
         [self.screenController start];
     } else if ([action isEqualToString:@"stop"] || [action isEqualToString:@"stopScreenAnnotation"]) {
         [self.screenController stop];
+    } else if ([action isEqualToString:@"restoreFullscreen"]) {
+        [self.screenController enterNativeFullscreenIfNeeded];
     }
 }
 

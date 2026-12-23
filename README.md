@@ -69,10 +69,14 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 
 - 底栏新增「批注屏幕」入口，启动页（欢迎页）同步新增「屏幕批注」大按钮；
 - 批注层一比一复现黑板的多点触控与手掌橡皮：每指独立平滑 / 速度压力 / 补点 / 收笔，多指并行书写，第二根手指不误判手掌，手势橡皮阈值 / 自适应基线 / 橡皮宽度 / 圆环光标与黑板一致；橡皮二级面板提供「手势橡皮（笔模式可用）」开关与「触发灵敏度」滑杆；
-- 屏幕批注底栏与黑板底栏统一为 iOS 26 式液态玻璃：黑板底栏在 Chrome / Edge 与新版 WebKit（macOS 26+ / iOS 26+ 的 Safari / WKWebView）下用 SVG `feDisplacementMap` 做真实背景折射（参考 [liquid-glass-web](https://github.com/xiaofangstudio/liquid-glass-web)），不支持的内核退回清透毛玻璃 + 棱边色散；原生批注底栏在 macOS 26+ 直接使用系统 `NSGlassEffectView`（`Regular` 深色外观 + `effectIsInteractive`，与 iOS 26 液态玻璃同源），旧系统用 `NSVisualEffectView` + CoreGraphics 绘制清透玻璃、棱边色散、底部内阴影，指示块 500ms 回弹、按压带果冻变形；
+- 屏幕批注底栏与黑板底栏统一为 iOS 26 式液态玻璃：黑板底栏在 Chrome / Edge 与新版 WebKit（macOS 26+ / iOS 26+ 的 Safari / WKWebView）下用 SVG `feDisplacementMap` 做真实背景折射（参考 [liquid-glass-web](https://github.com/xiaofangstudio/liquid-glass-web)），不支持的内核退回清透毛玻璃 + 棱边色散；原生批注底栏在 macOS 26+ 直接使用系统 `NSGlassEffectView`（`Regular` 深色外观 + `effectIsInteractive`，与 iOS 26 液态玻璃同源），旧系统用 `NSVisualEffectView` + CoreGraphics 绘制清透玻璃、棱边色散、底部内阴影；
+- 原生批注底栏动画对齐 iOS 26 官方感受：切换选中项时玻璃指示块左右边缘走两组独立弹簧（前缘先走、后缘稍慢，拖动中拉长并上下压扁，到站回弹聚拢），选中图标轻弹一下，整条玻璃底栏被“拨动”时做一次极轻的液波形变，按钮按住果冻压扁、松手欠阻尼弹回，底栏入场由底部凝聚弹出，光标划过带随指柔光；
+- 首次进入屏幕批注默认停在「停止并清屏」态（绿色高亮在「停止并清屏」上、不拦截屏幕、无墨迹）；点画笔 / 橡皮自动开始批注并恢复正常工具高亮；
+- 修复真实鼠标 / 触屏在批注中无效：收起黑板后显式把应用拉回前台并让覆盖层成为 key/main window（同时禁用系统自动终止）；不再按 `NSEventSubtypeTouch` 直接丢弃鼠标事件——只有当直接触控手势识别器确实收到活跃 `NSTouch` 时才忽略系统合成的鼠标事件，远程触控 / 只上报 `subtype=Touch` 的触控设备会按普通单指针正常绘制；点击后台底栏先激活应用，画布落笔时自动把覆盖层切为 key window，避免“合成事件能画、真实鼠标和触屏没反应”；
+- 黑板处于全屏时点击屏幕批注，先退出全屏再进入批注；返回黑板后自动恢复全屏（同时兼容网页 `document.fullscreenElement` 全屏并在必要时由宿主兜底切回窗口全屏）；
 - 点「停止并保留」/「停止并清屏」后，底栏绿色高亮会移动到刚按下的停止按钮上，再次点画笔 / 橡皮开始批注时回到工具高亮；
 - 停止批注拆成三个按钮：**停止并保留**、**停止并清屏**、**返回黑板**；批注过程与批注间歇期悬浮底栏都保留在屏幕上；
-- 删除账号登录入口；批注模式画笔默认红色 4px，笔锋与黑板一致；
+- 删除账号登录入口；批注模式画笔默认红色 4px，笔锋、多点触控、手掌橡皮等与黑板一致；
 - 仅实现 macOS 版，不关注 Windows 兼容性。
 
 **10.3.5**
@@ -90,10 +94,11 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 
 ### 入口与流程
 
-1. 在黑板底栏点击 **「批注屏幕」**，或在启动页点击 **「屏幕批注」**；
-2. 宿主收起黑板窗口，在全部屏幕上方铺一层**全屏透明覆盖层**，并显示悬浮底栏（位置可拖动，自动记住）；
-3. 刚进入时处于「待批注」穿透态：鼠标 / 触摸会直接落到下层应用；**点击底栏的画笔或橡皮后自动开始批注**；
-4. 批注过程中与批注间歇期，悬浮底栏始终保留在屏幕上：点「停止并保留」/「停止并清屏」后覆盖层进入穿透态，可以直接操作下层应用，再点底栏画笔 / 橡皮又自动恢复捕获。
+1. 在黑板底栏点击 **「批注屏幕」**，或在启动页点击 **「屏幕批注」**；若黑板窗口正处于全屏（绿色按钮的原生全屏，或网页全屏），会先退出全屏再进入批注；
+2. 宿主收起黑板窗口，在全部屏幕上方铺一层**全屏透明覆盖层**，并显示悬浮底栏（位置可拖动，自动记住）；同时把应用保持在前台，保证真实鼠标、触控屏和压感笔都能落到批注层；
+3. 刚进入时默认停在 **「停止并清屏」** 态：不拦截屏幕、画布为空，底栏绿色高亮停在「停止并清屏」按钮上；鼠标 / 触摸会直接落到下层应用；**点击底栏的画笔或橡皮后自动开始批注**，高亮随之回到当前工具（笔默认红色）；
+4. 批注过程中与批注间歇期，悬浮底栏始终保留在屏幕上：点「停止并保留」/「停止并清屏」后覆盖层进入穿透态，可以直接操作下层应用，再点底栏画笔 / 橡皮又自动恢复捕获；
+5. 点「返回黑板」回到黑板窗口并清屏；若进入批注前黑板是全屏，返回后自动恢复全屏。
 
 ### 批注底栏与二级面板
 
@@ -110,7 +115,7 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 | 6 | 停止并清屏 | 停止批注并清除全部墨迹，不返回黑板 |
 | 7 | 返回黑板 | 停止批注、清屏并回到黑板窗口 |
 
-> 高亮规则：批注中高亮跟随当前工具（画笔 / 橡皮）；点击「停止并保留」或「停止并清屏」后，绿色指示块滑到对应的停止按钮上，不再停在画笔上；再次点击画笔 / 橡皮开始批注时高亮回到工具。
+> 高亮规则：首次进入默认高亮「停止并清屏」；批注中高亮跟随当前工具（画笔 / 橡皮）；点击「停止并保留」或「停止并清屏」后，绿色指示块以液态拉伸动画滑到对应的停止按钮上并停住，不再停在画笔上；再次点击画笔 / 橡皮开始批注时高亮回到工具。
 
 两个二级面板均支持右上角图钉固定到屏幕、拖动、`×` 关闭：
 
@@ -129,7 +134,7 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 | 手势橡皮宽度 | `max(橡皮大小, min(橡皮大小 × 1.5, 接触面积 × 1.6))`，并显示同款圆环光标 |
 | macOS 触控屏近似 | `NSTouch` 不公开接触面积：同一时刻 **3 个以上紧邻触点**（归一化包围盒对角线 ≤ 0.38）合并为一枚手掌指针，按触点数量与扩散度折算等效接触面积，再走同一套阈值公式；分散的多指仍逐指书写 |
 | 收笔兜底 | 暂停批注、切换工具、清空、失焦或 `touchesCancelled` 时，把仍在写的笔迹正常提交，避免墨迹卡在画布上 |
-| 鼠标 / 数位板 | 继续走原生 mouse / tablet 事件，鼠标永不触发手势橡皮；触控模拟的鼠标事件不会在画布上重复画第二笔 |
+| 鼠标 / 数位板 | 继续走原生 mouse / tablet 事件，鼠标永不触发手势橡皮；直接触控活跃时系统合成的 `subtype=Touch` 鼠标事件会被去重，不会在画布上重复画第二笔；没有 `NSTouch` 的远程触控 / 触控笔驱动仍可单指书写 |
 
 设置（手势橡皮开关、灵敏度）通过 `NSUserDefaults` 持久化：`EN10AnnoGestureEraser`、`EN10AnnoGestureSens`、`EN10ScreenToolbarFrame`。
 
@@ -138,7 +143,11 @@ ParkerEasiNote10（快捷白板10）是一个**离线优先的课堂白板**：�
 参考 [xiaofangstudio/liquid-glass-web](https://github.com/xiaofangstudio/liquid-glass-web) 的 iOS 26 折射方案实现：
 
 - **黑板底栏**（`js/features/liquid-glass.js` + `css/app.css` + `css/components.css`）：在 Chrome / Edge 与新版 WebKit（macOS 26+ 的 Safari / WKWebView）下，用内缩圆角矩形 SDF 生成 R/G 位移贴图，通过 SVG `feDisplacementMap` + `backdrop-filter: url(#lg-toolbar-filter) blur(.25px) contrast(1.2) brightness(1.05) saturate(1.1)` 对背后的画面做真实折射，再叠 `rgba(255,255,255,.08)` 薄染色、底部内阴影与棱边亮线；指针划过带柔光（体积光），按钮按下 `scale(1.06,.92)` 果冻按压；底栏尺寸变化时 `ResizeObserver` 自动重建位移贴图。不支持 `backdrop-filter: url()` 的旧内核自动降级为清透毛玻璃 + 棱边色散，深色自适应（`body.bar-dark`）保留深色染色保证白底可读；
-- **屏幕批注底栏**（`ScreenAnnotation.m`）：macOS 26+ 直接用 AppKit 的 `NSGlassEffectView`（`NSGlassEffectViewStyleRegular`、深色外观、`effectIsInteractive = YES`）获得与 iOS 26 同源的真实折射、悬停响应；旧系统退回 `NSVisualEffectView` + CoreGraphics 自绘清透玻璃胶囊（白色薄染色、左青右粉棱边色散、顶部镜面高光、底部内阴影、1px 亮边）。两种路径共用绿色玻璃指示块：切换使用 500ms 弹簧回弹（`1 − e^(−5t)·cos(9t)`），按钮按压带果冻变形与柔光；停止后高亮停在刚按下的停止按钮上。
+- **屏幕批注底栏**（`ScreenAnnotation.m`）：macOS 26+ 直接用 AppKit 的 `NSGlassEffectView`（`NSGlassEffectViewStyleRegular`、深色外观、`effectIsInteractive = YES`）获得与 iOS 26 同源的真实折射、悬停响应；旧系统退回 `NSVisualEffectView` + CoreGraphics 自绘清透玻璃胶囊（白色薄染色、左青右粉棱边色散、顶部镜面高光、底部内阴影、1px 亮边）。两种路径共用绿色玻璃指示块与一套 **iOS 26 液态动画**：
+  - **液态指示块**：左右边缘分别由欠阻尼弹簧推进（前缘先出发、后缘稍慢），移动过程中指示块被横向拉长、上下压扁，到站回弹聚拢；
+  - **图标与底栏回弹**：选中项图标被“吸住”时轻弹一下，整条玻璃底栏做一次极轻的横向拉伸 / 竖向压扁形变波；
+  - **果冻按压**：按钮按住时横向张开、纵向压扁，松手沿欠阻尼弹簧回弹过冲后收回；
+  - **入场与柔光**：底栏从底部凝聚弹出（缩放弹簧 + 上移 + 淡入），光标划过玻璃时有跟随指针的高光；macOS 27 上同时启用系统 `effectIsInteractive`。
 
 ---
 
@@ -277,8 +286,11 @@ bash desktop-build/macos/build.sh
   - 全屏透明 `NSPanel` 覆盖层 + 常驻悬浮 `NSPanel` 底栏（macOS 26+ 用系统 `NSGlassEffectView`，旧系统 `NSVisualEffectView` + 自绘液态玻璃）；
   - `EN10AnnoCanvasView`：笔迹 / 橡皮丝带绘制、快照栈、圆环光标、统一 pointer 记录与多点输入；
   - `EN10AnnoTouchGestureRecognizer`：只接收 `NSTouchTypeMaskDirect` 的 `NSGestureRecognizer` 子类，处理触控屏 / Sidecar 的多指与手掌聚簇；鼠标 / 数位板保持 mouse / tablet 事件路径；
+  - 输入兼容：不直接丢弃 `NSEventSubtypeTouch` 鼠标事件，仅在直接触控活跃或刚结束 0.18s 内去重；`subtype=1/2/3/4/5` 的远程鼠标 / 触控事件统一走同一条 pointer 绘制路径，并处理“合成鼠标事件先到、`NSTouch` 后到”的竞态（撤掉尚未提交的合成笔迹，交给多指直接触控接管）；
   - 手势橡皮控制器：与黑板 JS 同款阈值、基线、宽度公式和持久化开关；
-  - 底栏：8 项工具、绿色指示块、画笔 / 橡皮二级面板（可图钉固定）、三态停止；点击画笔 / 橡皮才进入捕获态，其余时间穿透；
+  - 底栏：8 项工具、绿色指示块（双弹簧液态拉伸）、画笔 / 橡皮二级面板（可图钉固定）、三态停止；点击画笔 / 橡皮才进入捕获态，其余时间穿透；
+  - 前台与输入稳定性：收起黑板后先让覆盖层成为 key/main window 并多次显式激活应用（避开 macOS 14+ `activateIgnoringOtherApps:` 失效的问题），并禁用系统自动终止，防止全屏 Space 切换或短暂无可见窗口时进程被回收；非激活状态下点底栏 / 二级面板先激活应用，鼠标落笔时自动让覆盖层成为 key window；
+  - 全屏联动：进入前若 `NSWindowStyleMaskFullScreen` 为真，先 `toggleFullScreen:` 退出并监听 `NSWindowDidExitFullScreenNotification` 再启动；返回时记录原状态并恢复全屏；网页全屏路径在 `screen-annotate.js` 里先 `document.exitFullscreen()`，返回后尝试 `requestFullscreen()`，被用户手势策略拒绝时发 `restoreFullscreen` 让宿主切回原生全屏兜底；
 - `web/index.html` 是 iframe 外壳，负责把 `web/src` 白板页面的 `postMessage` 转发给 WKWebView；`js/features/screen-annotate.js` 兼容 direct / relay 两种桥接方式。
 
 ---
@@ -359,7 +371,7 @@ ParkerEasiNote-mac/
 ### 8.2 屏幕批注桥接
 
 - 宿主 → 页面：`window.EN10Screen.onNative({ event:'started' | 'stopped' | 'bridge', available })`；iframe 场景用 `postMessage({source:'en10-native', ...})` 转发；
-- 页面 → 宿主：`window.webkit.messageHandlers.en10Screen.postMessage({action:'start' | 'stop'})`；
+- 页面 → 宿主：`window.webkit.messageHandlers.en10Screen.postMessage({action:'start' | 'stop' | 'restoreFullscreen'})`；`restoreFullscreen` 用于网页全屏退出后脚本无权重新进入全屏时，由宿主把黑板窗口切回原生全屏；
 - `window.__EN10MacNative === true` 表示页面运行在 Mac 壳内。
 
 ### 8.3 修改后的自测
@@ -412,9 +424,13 @@ diff -q README.md web/src/README.md
 
 屏幕批注需要 macOS 原生宿主（全屏透明覆盖层与系统级悬浮工具栏是浏览器做不到的）。请用 `bash desktop-build/macos/build.sh` 构建并打开 `EasiNote.app`；网页版不会假装可用，只会提示「屏幕批注仅支持 Mac 桌面版」。
 
-**Q：批注模式点一下屏幕就退出了？**
+**Q：批注模式点一下屏幕没有反应？**
 
-刚进入批注模式是「待批注」穿透态，鼠标点击会落到下层应用，这是为了不挡住你切换要讲的内容；**点击底栏的画笔或橡皮才会自动开始捕获批注**。批注中途点底栏「停止并保留」只会暂停捕获并保留墨迹，底栏仍在屏幕上，再点画笔即可继续。
+刚进入批注模式默认停在「停止并清屏」穿透态（底栏高亮就在「停止并清屏」上），此时鼠标点击会落到下层应用，这是为了不挡住你切换要讲的内容；**点击底栏的画笔或橡皮会自动开始捕获批注**，高亮回到画笔 / 橡皮。批注中途点底栏「停止并保留」只会暂停捕获并保留墨迹，底栏仍在屏幕上，再点画笔即可继续。若应用被其它窗口切到后台，点击批注底栏时会自动把应用拉回前台再开始批注。
+
+**Q：黑板全屏时点「批注屏幕」会怎样？**
+
+先退出全屏，等窗口回到桌面后再进入屏幕批注；从批注返回黑板时自动恢复到进入前的全屏状态。
 
 **Q：三个停止按钮有什么区别？**
 

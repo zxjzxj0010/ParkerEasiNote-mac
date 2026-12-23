@@ -10,6 +10,72 @@
   var active = false;
   var pendingReply = null;
   var pendingTimer = 0;
+  var pageFullscreenBeforeAnno = false;
+  var starting = false;
+
+  function isPageFullscreen(){
+    return !!(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
+  /* 网页全屏时先退出全屏（等 WebKit 把页面搬回黑板窗口），再通知宿主启动批注 */
+  function beginAnnotation(){
+    if(active || starting) return;
+    if(isPageFullscreen()){
+      pageFullscreenBeforeAnno = true;
+      starting = true;
+      var finished = false;
+      var finish = function(){
+        if(finished) return;
+        finished = true;
+        starting = false;
+        request('start');
+      };
+      var safety = setTimeout(finish, 300);
+      try{
+        var p = document.exitFullscreen ? document.exitFullscreen() : null;
+        if(p && typeof p.then === 'function'){
+          p.then(function(){
+            clearTimeout(safety);
+            setTimeout(finish, 40);
+          }).catch(function(){
+            clearTimeout(safety);
+            finish();
+          });
+        } else {
+          setTimeout(function(){ clearTimeout(safety); finish(); }, 140);
+        }
+      }catch(e){
+        clearTimeout(safety);
+        setTimeout(finish, 60);
+      }
+      return;
+    }
+    request('start');
+  }
+
+  /* 返回黑板后，如果进入批注前是网页全屏就恢复全屏；
+     脚本无权重新进入全屏时，让原生宿主把黑板窗口切回全屏兜底 */
+  function restorePageFullscreen(){
+    if(!pageFullscreenBeforeAnno) return;
+    pageFullscreenBeforeAnno = false;
+    setTimeout(function(){
+      var el = document.documentElement;
+      var req = el && (el.requestFullscreen || el.webkitRequestFullscreen);
+      if(!req){ request('restoreFullscreen'); return; }
+      try{
+        var result = req.call(el);
+        if(result && typeof result.then === 'function'){
+          result.catch(function(){ request('restoreFullscreen'); });
+        } else {
+          setTimeout(function(){
+            if(!isPageFullscreen()) request('restoreFullscreen');
+          }, 650);
+        }
+      }catch(e){
+        request('restoreFullscreen');
+      }
+    }, 90);
+  }
 
   function directBridge(){
     try{
@@ -99,6 +165,7 @@
       return;
     }
     if(msg.event === 'started'){
+      starting = false;
       setActive(true);
       return;
     }
@@ -106,6 +173,7 @@
       var wasActive = active;
       setActive(false);
       if(wasActive) toastStopped();
+      restorePageFullscreen();
     }
   }
 
@@ -118,7 +186,7 @@
       }
       if(window.EN10Tiles && EN10Tiles.close) EN10Tiles.close(true);
       if(active) request('stop');
-      else request('start');
+      else beginAnnotation();
     });
   }
 
@@ -140,8 +208,8 @@
         return !!(p && p.webkit && p.webkit.messageHandlers && p.webkit.messageHandlers.en10Screen);
       }catch(e){ return false; }
     },
-    start: function(){ if(!active) request('start'); },
+    start: function(){ if(!active) beginAnnotation(); },
     stop: function(){ if(active) request('stop'); },
-    toggle: function(){ if(active) request('stop'); else request('start'); }
+    toggle: function(){ if(active) request('stop'); else beginAnnotation(); }
   };
 })();

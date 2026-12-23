@@ -77,6 +77,24 @@ static NSRect EN10AnnoVirtualScreenFrame(void)
     return frame;
 }
 
+/* 主窗口收起 / 批注底栏点击后，必须真正把 App 拉回前台：
+   macOS 14+ 的 activateIgnoringOtherApps: 已基本失效，App 停在后台时
+   真实鼠标第一次点击与非激活态的触屏/数位板事件都送不到透明覆盖层；
+   合成 CGEvent（直接注入 HID）却能穿过这一层，造成“脚本能画、真鼠标不行”。 */
+static void EN10AnnoActivateApplication(void)
+{
+    NSRunningApplication *current = [NSRunningApplication currentApplication];
+    if (current) {
+        [current activateWithOptions:(NSApplicationActivateAllWindows |
+                                      NSApplicationActivateIgnoringOtherApps)];
+    }
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
 /* ========== Font Awesome 图标（复用应用内置的 fa-solid-900.ttf） ========== */
 
 enum {
@@ -456,12 +474,16 @@ typedef NS_ENUM(NSInteger, EN10AnnoPointerKind) {
 @property (nonatomic, assign) BOOL panelPinned;
 @property (nonatomic, assign) EN10AnnoPanelKind panelKind;
 @property (nonatomic, assign) BOOL hasBuiltWindows;
+@property (nonatomic, assign) BOOL pendingStartAfterFullscreenExit;
+@property (nonatomic, assign) BOOL restoreFullscreenAfterAnnotation;
+@property (nonatomic, assign) NSInteger toolbarAnimToken;
 
 - (NSColor *)currentPenColor;
 @property (nonatomic, assign, readonly) BOOL eraserSelected;
 - (BOOL)canUndoInk;
 - (BOOL)hasInk;
 - (void)beginCapturing;
+- (void)reassertOverlayKeyForCapturing;
 - (void)pauseCapturing;
 - (void)toolbarSelectPen;
 - (void)toolbarSelectEraser;
@@ -522,6 +544,7 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 @property (nonatomic, assign) CGFloat eraseW;
 @property (nonatomic, assign) CGFloat ringX, ringY;
 @property (nonatomic, assign) BOOL palm;
+@property (nonatomic, assign) BOOL fromTouchMouse;
 @property (nonatomic, strong) NSMutableSet<NSString *> *memberKeys;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *memberPoints;
 @end
@@ -567,6 +590,7 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 - (void)handleDirectTouchesBegan:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now;
 - (void)handleDirectTouchesMoved:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now;
 - (void)handleDirectTouchesEnded:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now cancelled:(BOOL)cancelled;
+- (void)noteDirectTouchActivity;
 @end
 
 @interface EN10AnnoCanvasView ()
@@ -579,6 +603,8 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 @property (nonatomic, assign) NSInteger palmCounter;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSCursor *> *cursorCache;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
+@property (nonatomic, assign) CFTimeInterval lastDirectTouchTime;
+@property (nonatomic, assign) CFTimeInterval lastTouchMouseDownTime;
 @end
 
 @implementation EN10AnnoCanvasView
@@ -597,6 +623,9 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
         _cursorCache = [NSMutableDictionary dictionary];
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
+        /* 触控屏 / Sidecar 直接触控：显式声明接收直接触控，手势识别器与触摸事件才都能收到 */
+        self.allowedTouchTypes = NSTouchTypeMaskDirect;
+        self.wantsRestingTouches = NO;
     }
     return self;
 }
@@ -792,6 +821,27 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 
 /* ---- 输入：与黑板 onDown / onMove / onUp 的压力、平滑、补点逻辑一致 ---- */
 
+- (void)noteDirectTouchActivity
+{
+    self.lastDirectTouchTime = CACurrentMediaTime();
+}
+
+/* 真触控屏 / Sidecar 上，系统会把直接触控同时合成成 subtype=Touch 的鼠标事件。
+   只有在直接触控真正活跃（手势识别器已拿到 NSTouch）时才忽略这些合成事件，
+   避免一指画两笔；如果设备（如远程触控 / 某些触控笔驱动）只发 subtype=Touch
+   的鼠标事件而没有 NSTouch，就把它当普通单指针处理，不能直接丢掉。 */
+- (BOOL)shouldIgnoreTouchSynthesizedMouseEvent:(NSEvent *)event
+{
+    if (event.subtype != NSEventSubtypeTouch) return NO;
+    CFTimeInterval now = CACurrentMediaTime();
+    BOOL recentDirect = (self.lastDirectTouchTime > 0.0 && now - self.lastDirectTouchTime < 0.18);
+    EN10AnnoTouchGestureRecognizer *rec = self.touchRecognizer;
+    /* activeKeys 仅在 0.5s 内确有直接触控活动时才算数，避免异常丢 touchesEnded 后永久丢掉鼠标事件 */
+    BOOL directActive = (rec && rec.enabled && rec.activeKeys.count > 0 &&
+                         self.lastDirectTouchTime > 0.0 && now - self.lastDirectTouchTime < 0.5);
+    return recentDirect || directActive;
+}
+
 - (BOOL)tabletPressureForEvent:(NSEvent *)event outValue:(CGFloat *)outValue
 {
     if (event.subtype == NSEventSubtypeTabletPoint) {
@@ -984,13 +1034,16 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
     [self setNeedsDisplay:YES];
 }
 
-/* ---- 鼠标 / 数位板：保持原有 mouse 事件路径 ---- */
+/* ---- 鼠标 / 数位板 / 远程触控合成的鼠标事件：统一走同一条绘制路径 ---- */
 
 - (void)mouseDown:(NSEvent *)event
 {
     if (!self.capturing) return;
-    /* 触控被 AppKit 模拟成的鼠标事件交给手势识别器统一处理，避免同一次触摸画两笔 */
-    if (event.subtype == NSEventSubtypeTouch) return;
+    if ([self shouldIgnoreTouchSynthesizedMouseEvent:event]) return;
+    /* 实际输入（App 未激活 / 覆盖层不是 key 时）先确保窗口拿到焦点，
+       否则真实鼠标的第一次落笔可能被系统吞掉，而合成事件不受影响 */
+    if (!NSApp.isActive) EN10AnnoActivateApplication();
+    if (!self.window.isKeyWindow) [self.window makeKeyWindow];
     [self.window makeFirstResponder:self];
     [self.controller closeTransientPanel];
 
@@ -998,14 +1051,19 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
     BOOL tablet = (event.subtype == NSEventSubtypeTabletPoint);
     CGFloat nativePressure = 0.5;
     BOOL hasNative = [self tabletPressureForEvent:event outValue:&nativePressure];
-    EN10AnnoPointerKind kind = tablet ? EN10AnnoPointerPen : EN10AnnoPointerMouse;
+    EN10AnnoPointerKind kind = (tablet && hasNative) ? EN10AnnoPointerPen : EN10AnnoPointerMouse;
     [self beginPointerWithID:@"mouse" point:point kind:kind contactSize:0.0
                   timestampMs:event.timestamp * 1000.0 pressure:nativePressure hasNativePressure:hasNative];
+    if (event.subtype == NSEventSubtypeTouch) {
+        EN10AnnoPointerRec *rec = self.pointerRecs[@"mouse"];
+        if (rec) rec.fromTouchMouse = YES;
+        self.lastTouchMouseDownTime = CACurrentMediaTime();
+    }
 }
 
 - (void)mouseDragged:(NSEvent *)event
 {
-    if (!self.capturing || event.subtype == NSEventSubtypeTouch) return;
+    if (!self.capturing || [self shouldIgnoreTouchSynthesizedMouseEvent:event]) return;
     if (!self.pointerRecs[@"mouse"]) return;
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     CGFloat nativePressure = 0.5;
@@ -1016,7 +1074,7 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 
 - (void)mouseUp:(NSEvent *)event
 {
-    if (event.subtype == NSEventSubtypeTouch) return;
+    if ([self shouldIgnoreTouchSynthesizedMouseEvent:event]) return;
     if (!self.pointerRecs[@"mouse"]) return;
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     [self endPointerWithID:@"mouse" point:point timestampMs:event.timestamp * 1000.0];
@@ -1056,6 +1114,14 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 - (void)handleDirectTouchesBegan:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now
 {
     if (!self.capturing || touches.count == 0) return;
+    /* 若系统先派发了合成鼠标事件、紧接着才送到 NSTouch（同一根手指），
+       撤掉那笔尚未提交的合成鼠标墨迹，改由多指直接触控接管，避免画两笔 */
+    EN10AnnoPointerRec *synth = self.pointerRecs[@"mouse"];
+    if (synth && synth.fromTouchMouse &&
+        CACurrentMediaTime() - self.lastTouchMouseDownTime < 0.16) {
+        [self dropPointerRec:@"mouse"];
+        [self setNeedsDisplay:YES];
+    }
 
     NSMutableArray<NSString *> *newKeys = [NSMutableArray array];
     NSMutableDictionary<NSString *, NSValue *> *points = [NSMutableDictionary dictionary];
@@ -1286,6 +1352,7 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
     if (!self.canvas || !self.canvas.capturing) return;
     NSSet<NSTouch *> *began = [self touchesInEvent:event phase:NSTouchPhaseBegan];
     if (began.count == 0) return;
+    [self.canvas noteDirectTouchActivity];
     for (NSTouch *t in began) {
         NSString *key = EN10AnnoTouchKey(t);
         if (key.length) [self.activeKeys addObject:key];
@@ -1305,6 +1372,7 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
     if (!self.canvas || !self.canvas.capturing) return;
     NSSet<NSTouch *> *moved = [self touchesInEvent:event phase:NSTouchPhaseMoved];
     if (moved.count == 0) return;
+    [self.canvas noteDirectTouchActivity];
     [self updateCachedPoints:moved];
     [self.canvas handleDirectTouchesMoved:moved timestampMs:event.timestamp * 1000.0];
     if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) {
@@ -1316,6 +1384,7 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
 {
     [super touchesEndedWithEvent:event];
     NSSet<NSTouch *> *ended = [self touchesInEvent:event phase:NSTouchPhaseEnded];
+    if (ended.count > 0 && self.canvas) [self.canvas noteDirectTouchActivity];
     [self updateCachedPoints:ended];
     if (self.canvas) {
         [self.canvas handleDirectTouchesEnded:ended timestampMs:event.timestamp * 1000.0 cancelled:NO];
@@ -1338,6 +1407,7 @@ static NSString *EN10AnnoTouchKey(NSTouch *touch)
     NSSet<NSTouch *> *cancelled = [self touchesInEvent:event phase:NSTouchPhaseCancelled];
     if (cancelled.count == 0) cancelled = [event touchesForView:self.view];
     if (self.canvas) {
+        [self.canvas noteDirectTouchActivity];
         if (cancelled.count > 0) {
             [self.canvas handleDirectTouchesEnded:cancelled timestampMs:event.timestamp * 1000.0 cancelled:YES];
         } else {
@@ -1605,15 +1675,29 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
 @property (nonatomic, assign) NSInteger pressedIndex;
 @property (nonatomic, assign) BOOL usesNativeGlass;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
-@property (nonatomic, assign) CGFloat indicatorX;
-@property (nonatomic, assign) CGFloat indicatorTargetX;
-@property (nonatomic, assign) CGFloat indicatorStartX;
-@property (nonatomic, assign) CFTimeInterval indicatorAnimStart;
+/* iOS 26 液态玻璃指示块：左右两条边分别用独立弹簧推进，
+   移动时前缘先走、宽度被拉长再回弹，配合竖向压扁形成“液态聚拢”。 */
+@property (nonatomic, assign) CGFloat indLeft;
+@property (nonatomic, assign) CGFloat indRight;
+@property (nonatomic, assign) CGFloat indVLeft;
+@property (nonatomic, assign) CGFloat indVRight;
+@property (nonatomic, assign) CGFloat indTargetLeft;
+@property (nonatomic, assign) CGFloat indTargetRight;
 @property (nonatomic, assign) BOOL indicatorReady;
+@property (nonatomic, assign) CFTimeInterval animLastTime;
 @property (nonatomic, strong) NSTimer *indicatorTimer;
+@property (nonatomic, assign) NSInteger activePopIndex;
+@property (nonatomic, assign) CFTimeInterval activePopStart;
+@property (nonatomic, assign) NSInteger bounceIndex;
+@property (nonatomic, assign) CFTimeInterval bounceStart;
+@property (nonatomic, assign) BOOL bounceActive;
+@property (nonatomic, assign) CGFloat pointerX;
+@property (nonatomic, assign) BOOL pointerInside;
 - (NSSize)preferredSize;
 - (void)reloadItems;
+- (void)resetIndicator;
 - (void)stopIndicatorTimer;
+- (void)pulseGlassBody;
 - (NSRect)screenRectForKind:(EN10AnnoTBItemKind)kind;
 @end
 
@@ -1625,6 +1709,9 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     if (self) {
         _hoveredIndex = -1;
         _pressedIndex = -1;
+        _bounceIndex = -1;
+        _activePopIndex = -1;
+        _pointerInside = NO;
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
     }
@@ -1648,12 +1735,27 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
 {
     [self.indicatorTimer invalidate];
     self.indicatorTimer = nil;
+    self.animLastTime = 0;
+}
+
+- (void)resetIndicator
+{
+    [self stopIndicatorTimer];
+    self.indicatorReady = NO;
+    self.indVLeft = 0;
+    self.indVRight = 0;
+    self.activePopIndex = -1;
+    self.activePopStart = 0;
+    self.bounceIndex = -1;
+    self.bounceActive = NO;
+    [self setNeedsDisplay:YES];
 }
 
 - (void)startIndicatorTimer
 {
     if (self.indicatorTimer) return;
-    self.indicatorTimer = [NSTimer timerWithTimeInterval:1.0 / 60.0
+    self.animLastTime = CACurrentMediaTime();
+    self.indicatorTimer = [NSTimer timerWithTimeInterval:1.0 / 120.0
                                                   target:self
                                                 selector:@selector(indicatorTick:)
                                                 userInfo:nil
@@ -1661,20 +1763,93 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     [[NSRunLoop mainRunLoop] addTimer:self.indicatorTimer forMode:NSRunLoopCommonModes];
 }
 
+- (NSRect)indicatorRect
+{
+    CGFloat w = MAX(kAnnoToolItemW * 0.72, self.indRight - self.indLeft);
+    CGFloat stretch = MAX(0.0, w - kAnnoToolItemW);
+    CGFloat speed = fabs(self.indVLeft + self.indVRight) * 0.5;
+    /* 移动时上下略压扁、左右被前缘拉长；到站后由欠阻尼弹簧回弹，像一滴液体被吸附到按钮上 */
+    CGFloat squish = MIN(4.6, stretch * 0.15 + MIN(2.2, speed * 0.0032));
+    NSRect ind = NSMakeRect(self.indLeft,
+                            kAnnoToolbarPadding + squish * 0.5,
+                            w,
+                            kAnnoToolItemH - squish);
+    return ind;
+}
+
+- (CGFloat)releaseScaleYForIndex:(NSInteger)index now:(CFTimeInterval)now
+{
+    if (!self.bounceActive || self.bounceIndex != index) return 1.0;
+    CGFloat t = (CGFloat)(now - self.bounceStart);
+    if (t < 0.0) t = 0.0;
+    if (t > 0.58) return 1.0;
+    /* 松手后欠阻尼弹簧回弹：先略微反弹过头，再收回到 1（体积守恒：拉高时略收窄） */
+    CGFloat omega = 25.0, zeta = 0.38;
+    CGFloat wd = omega * sqrt(1.0 - zeta * zeta);
+    CGFloat x0 = -0.075;
+    CGFloat v0 = 3.6;
+    CGFloat decay = exp(-zeta * omega * t);
+    CGFloat y = decay * (x0 * cos(wd * t) +
+                         ((v0 + zeta * omega * x0) / wd) * sin(wd * t));
+    return MAX(0.90, MIN(1.085, 1.0 + y));
+}
+
+- (CGFloat)popScaleForIndex:(NSInteger)index now:(CFTimeInterval)now
+{
+    if (index != self.activePopIndex || self.activePopStart <= 0.0) return 1.0;
+    CGFloat t = (CGFloat)(now - self.activePopStart);
+    if (t < 0.0 || t > 0.5) return 1.0;
+    return 1.0 + 0.17 * exp(-8.0 * t) * sin(17.0 * t);
+}
+
 - (void)indicatorTick:(NSTimer *)timer
 {
-    /* 与 liquid-glass-web 同款 500ms 回弹：1 - exp(-5t) cos(9t) */
-    CGFloat duration = 0.5;
-    CGFloat t = (CGFloat)((CACurrentMediaTime() - self.indicatorAnimStart) / duration);
-    if (t >= 1.0) {
-        self.indicatorX = self.indicatorTargetX;
-        [self stopIndicatorTimer];
-    } else {
-        if (t < 0.0) t = 0.0;
-        CGFloat eased = 1.0 - exp(-5.0 * t) * cos(9.0 * t);
-        self.indicatorX = self.indicatorStartX + (self.indicatorTargetX - self.indicatorStartX) * eased;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (self.animLastTime <= 0.0) self.animLastTime = now - 1.0 / 120.0;
+    CGFloat dt = (CGFloat)(now - self.animLastTime);
+    self.animLastTime = now;
+    dt = MAX(1.0 / 240.0, MIN(1.0 / 30.0, dt));
+
+    BOOL moving = NO;
+    if (self.indicatorReady) {
+        NSInteger steps = MAX(1, (NSInteger)ceil(dt / (1.0 / 240.0)));
+        CGFloat h = dt / (CGFloat)steps;
+        for (NSInteger i = 0; i < steps; i++) {
+            CGFloat aL = -430.0 * (self.indLeft - self.indTargetLeft) - 27.0 * self.indVLeft;
+            CGFloat aR = -520.0 * (self.indRight - self.indTargetRight) - 25.0 * self.indVRight;
+            self.indVLeft += aL * h;
+            self.indLeft += self.indVLeft * h;
+            self.indVRight += aR * h;
+            self.indRight += self.indVRight * h;
+        }
+        if (fabs(self.indLeft - self.indTargetLeft) < 0.12 &&
+            fabs(self.indRight - self.indTargetRight) < 0.12 &&
+            fabs(self.indVLeft) < 1.2 && fabs(self.indVRight) < 1.2) {
+            self.indLeft = self.indTargetLeft;
+            self.indRight = self.indTargetRight;
+            self.indVLeft = 0.0;
+            self.indVRight = 0.0;
+        } else {
+            moving = YES;
+        }
     }
+
+    BOOL popAlive = NO;
+    if (self.activePopStart > 0.0) {
+        if (now - self.activePopStart < 0.5) popAlive = YES;
+        else self.activePopStart = 0.0;
+    }
+    BOOL bounceAlive = NO;
+    if (self.bounceActive) {
+        if (now - self.bounceStart < 0.58) bounceAlive = YES;
+        else {
+            self.bounceActive = NO;
+            self.bounceIndex = -1;
+        }
+    }
+
     [self setNeedsDisplay:YES];
+    if (!moving && !popAlive && !bounceAlive) [self stopIndicatorTimer];
 }
 
 - (EN10AnnoTBItem *)addItem:(EN10AnnoTBItemKind)kind icon:(uint32_t)icon label:(NSString *)label
@@ -1731,22 +1906,62 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
         [self addToolTipRect:item.rect owner:self userData:(__bridge void *)item];
     }
 
-    /* 绿色指示块跟随当前高亮项：通常为画笔 / 橡皮，停止后停在被按下的停止按钮 */
-    CGFloat targetX = 0;
-    for (EN10AnnoTBItem *item in items) {
-        if ([self isItemActive:item]) { targetX = item.rect.origin.x; break; }
+    /* 绿色液态玻璃指示块跟随当前高亮项：通常为画笔 / 橡皮，停止后停在被按下的停止按钮 */
+    CGFloat targetLeft = kAnnoToolbarPadding;
+    NSInteger activeIndex = -1;
+    for (NSUInteger i = 0; i < items.count; i++) {
+        if ([self isItemActive:items[i]]) {
+            activeIndex = (NSInteger)i;
+            targetLeft = items[i].rect.origin.x;
+            break;
+        }
     }
+    CGFloat targetRight = targetLeft + kAnnoToolItemW;
     if (!self.indicatorReady) {
         self.indicatorReady = YES;
-        self.indicatorX = targetX;
-        self.indicatorTargetX = targetX;
-    } else if (fabs(targetX - self.indicatorTargetX) > 0.1) {
-        self.indicatorStartX = self.indicatorX;
-        self.indicatorTargetX = targetX;
-        self.indicatorAnimStart = CACurrentMediaTime();
+        self.indLeft = targetLeft;
+        self.indRight = targetRight;
+        self.indVLeft = 0.0;
+        self.indVRight = 0.0;
+        self.indTargetLeft = targetLeft;
+        self.indTargetRight = targetRight;
+    } else if (fabs(targetLeft - self.indTargetLeft) > 0.1 ||
+               fabs(targetRight - self.indTargetRight) > 0.1) {
+        CGFloat dx = targetLeft - self.indLeft;
+        /* 前缘先出发，后缘稍慢：途中拉长、到站回弹聚拢 */
+        if (dx >= 0.0) self.indVRight += dx * 2.2;
+        else self.indVLeft += dx * 2.2;
+        self.indTargetLeft = targetLeft;
+        self.indTargetRight = targetRight;
+        if (activeIndex >= 0) {
+            self.activePopIndex = activeIndex;
+            self.activePopStart = CACurrentMediaTime();
+        }
+        [self pulseGlassBody];
         [self startIndicatorTimer];
     }
     [self setNeedsDisplay:YES];
+}
+
+/* 选中项切换时整条玻璃底栏做一次极轻的横向拉伸 / 竖向压扁回弹，
+   配合指示块滑动，模拟 iOS 26 液态玻璃被“拨动”后的形变波。 */
+- (void)pulseGlassBody
+{
+    CALayer *layer = self.window.contentView.layer;
+    if (!layer) return;
+    CAKeyframeAnimation *sx = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale.x"];
+    sx.values = @[@1.0, @1.018, @0.995, @1.006, @1.0];
+    sx.keyTimes = @[@0.0, @0.26, @0.58, @0.82, @1.0];
+    sx.duration = 0.46;
+    sx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [layer addAnimation:sx forKey:@"en10-lg-pulse-x"];
+
+    CAKeyframeAnimation *sy = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale.y"];
+    sy.values = @[@1.0, @0.988, @1.006, @0.997, @1.0];
+    sy.keyTimes = @[@0.0, @0.26, @0.58, @0.82, @1.0];
+    sy.duration = 0.46;
+    sy.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [layer addAnimation:sy forKey:@"en10-lg-pulse-y"];
 }
 
 - (BOOL)isItemActive:(EN10AnnoTBItem *)item
@@ -1789,26 +2004,34 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
 - (void)mouseMoved:(NSEvent *)event
 {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    self.pointerInside = YES;
+    self.pointerX = point.x;
     NSInteger idx = [self indexAtPoint:point];
     if (idx != self.hoveredIndex) {
         self.hoveredIndex = idx;
-        [self setNeedsDisplay:YES];
     }
+    [self setNeedsDisplay:YES];
 }
 
 - (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
 
 - (void)mouseExited:(NSEvent *)event
 {
+    self.pointerInside = NO;
     if (self.hoveredIndex != -1) {
         self.hoveredIndex = -1;
-        [self setNeedsDisplay:YES];
     }
+    [self setNeedsDisplay:YES];
 }
 
 - (void)mouseDown:(NSEvent *)event
 {
+    /* 真实鼠标 / 触屏落在非激活面板上时，先确保 App 真正回到前台，
+       后续覆盖层 makeKeyWindow 才会被系统接受（合成事件不走这条路径） */
+    if (!NSApp.isActive) EN10AnnoActivateApplication();
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    self.pointerInside = YES;
+    self.pointerX = point.x;
     NSInteger idx = [self indexAtPoint:point];
     if (idx < 0) {
         [self.controller closeTransientPanel];
@@ -1823,6 +2046,8 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     }
     if (!item.enabled) return;
     if (!item.isTool) [self.controller closeTransientPanel];
+    self.bounceActive = NO;
+    self.bounceIndex = -1;
     self.pressedIndex = idx;
     [self setNeedsDisplay:YES];
 }
@@ -1831,6 +2056,8 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
 {
     if (self.pressedIndex < 0) return;
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    self.pointerX = point.x;
+    self.pointerInside = YES;
     NSInteger idx = [self indexAtPoint:point];
     if (idx != self.hoveredIndex) {
         self.hoveredIndex = idx;
@@ -1843,6 +2070,11 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     NSInteger pressed = self.pressedIndex;
     self.pressedIndex = -1;
     if (pressed < 0) return;
+    /* 松手果冻回弹（与 iOS 26 按压松手一致） */
+    self.bounceIndex = pressed;
+    self.bounceStart = CACurrentMediaTime();
+    self.bounceActive = YES;
+    [self startIndicatorTimer];
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     NSInteger idx = [self indexAtPoint:point];
     if (idx != pressed || pressed >= (NSInteger)self.items.count) {
@@ -1864,6 +2096,8 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
         case EN10AnnoTBItemReturn:    [controller toolbarReturnToBoard]; break;
         default: break;
     }
+    /* 工具栏是悬浮非激活面板：点完工具后若仍在批注态，把 key window 还给全屏覆盖层 */
+    [controller reassertOverlayKeyForCapturing];
 }
 
 - (NSRect)screenRectForKind:(EN10AnnoTBItemKind)kind
@@ -1883,14 +2117,27 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
     BOOL hovered = (self.hoveredIndex == (NSInteger)index);
     BOOL pressed = (self.pressedIndex == (NSInteger)index);
     BOOL active = [self isItemActive:item];
+    CFTimeInterval now = CACurrentMediaTime();
 
     NSRect rect = item.rect;
     CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
-    if (ctx && pressed && item.enabled) {
-        /* iOS 26 果冻按压：横向略张开、纵向压扁，松手回弹 */
+
+    /* 按压果冻：按住时横向略张开、纵向压扁；松手走欠阻尼弹簧回弹，先冲过 1 再收回 */
+    CGFloat scaleY = 1.0;
+    CGFloat scaleX = 1.0;
+    if (pressed && item.enabled) {
+        scaleX = 1.055;
+        scaleY = 0.925;
+    } else if (self.bounceActive) {
+        scaleY = [self releaseScaleYForIndex:(NSInteger)index now:now];
+        if (fabs(scaleY - 1.0) > 0.002) scaleX = 1.0 + (1.0 - scaleY) * 0.75;
+        else { scaleX = 1.0; scaleY = 1.0; }
+    }
+    BOOL transformed = (ctx && (fabs(scaleX - 1.0) > 0.001 || fabs(scaleY - 1.0) > 0.001));
+    if (transformed) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, NSMidX(rect), NSMidY(rect));
-        CGContextScaleCTM(ctx, 1.055, 0.925);
+        CGContextScaleCTM(ctx, scaleX, scaleY);
         CGContextTranslateCTM(ctx, -NSMidX(rect), -NSMidY(rect));
     }
 
@@ -1924,13 +2171,50 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
 
     NSRect iconRect = NSMakeRect(rect.origin.x, rect.origin.y + 19.0, rect.size.width, 22.0);
     NSRect labelRect = NSMakeRect(rect.origin.x, rect.origin.y + 6.0, rect.size.width, 13.0);
-    EN10AnnoDrawIcon(item.icon, iconRect, color, 18.0);
+
+    /* 选中项图标弹跳：被液态指示块“吸住”时轻轻弹一下 */
+    CGFloat pop = [self popScaleForIndex:(NSInteger)index now:now];
+    if (ctx && fabs(pop - 1.0) > 0.001) {
+        CGContextSaveGState(ctx);
+        CGContextTranslateCTM(ctx, NSMidX(iconRect), NSMidY(iconRect));
+        CGContextScaleCTM(ctx, pop, pop);
+        CGContextTranslateCTM(ctx, -NSMidX(iconRect), -NSMidY(iconRect));
+        EN10AnnoDrawIcon(item.icon, iconRect, color, 18.0);
+        CGContextRestoreGState(ctx);
+    } else {
+        EN10AnnoDrawIcon(item.icon, iconRect, color, 18.0);
+    }
     EN10AnnoDrawText(item.label, labelRect, [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular],
                      color, NSTextAlignmentCenter, 0.0);
 
-    if (ctx && pressed && item.enabled) {
+    if (transformed) {
         CGContextRestoreGState(ctx);
     }
+}
+
+- (void)drawPointerGlow:(CGContextRef)cg
+{
+    if (!self.pointerInside) return;
+    CGFloat radius = kAnnoToolbarCorner - 0.5;
+    CGPathRef clip = CGPathCreateWithRoundedRect(CGRectInset(NSRectToCGRect(self.bounds), 0.5, 0.5),
+                                                 radius, radius, NULL);
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, clip);
+    CGContextClip(cg);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    NSArray *cols = @[
+        (id)EN10AnnoWhite(0.16).CGColor,
+        (id)EN10AnnoWhite(0.05).CGColor,
+        (id)EN10AnnoWhite(0.0).CGColor
+    ];
+    CGFloat locs[3] = {0.0, 0.46, 1.0};
+    CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)cols, locs);
+    CGPoint center = CGPointMake(self.pointerX, NSMidY(self.bounds));
+    CGContextDrawRadialGradient(cg, grad, center, 0.0, center, 132.0, 0);
+    CGGradientRelease(grad);
+    CGColorSpaceRelease(cs);
+    CGContextRestoreGState(cg);
+    CGPathRelease(clip);
 }
 
 - (void)drawRect:(NSRect)dirtyRect
@@ -1944,11 +2228,12 @@ static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
         EN10AnnoDrawLiquidGlassCapsule(cg, self.bounds, kAnnoToolbarCorner);
     }
 
-    /* 玻璃质感绿色指示块（在按钮下面） */
+    /* 玻璃质感绿色指示块（在按钮下面）；iOS 26 液态形态：随移动拉长、压扁、回弹 */
     if (self.indicatorReady) {
-        NSRect ind = NSMakeRect(self.indicatorX, kAnnoToolbarPadding, kAnnoToolItemW, kAnnoToolItemH);
-        EN10AnnoDrawGlassIndicator(cg, ind);
+        EN10AnnoDrawGlassIndicator(cg, [self indicatorRect]);
     }
+    /* 指针柔光：光标划过玻璃时一点高光跟着指尖走（iOS 26 interactive glass） */
+    [self drawPointerGlow:cg];
 
     for (NSUInteger i = 0; i < self.items.count; i++) {
         EN10AnnoTBItem *item = self.items[i];
@@ -2221,6 +2506,7 @@ typedef NS_ENUM(NSInteger, EN10AnnoSliderKind) {
 
 - (void)mouseDown:(NSEvent *)event
 {
+    if (!NSApp.isActive) EN10AnnoActivateApplication();
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     self.pressKind = EN10AnnoPanelPressNone;
     self.sliderKind = EN10AnnoSliderNone;
@@ -2314,6 +2600,7 @@ typedef NS_ENUM(NSInteger, EN10AnnoSliderKind) {
         }
     }
     [self setNeedsDisplay:YES];
+    [self.controller reassertOverlayKeyForCapturing];
 }
 
 #pragma mark - 绘制
@@ -2589,8 +2876,16 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
         } else {
             _gestureSens = 50.0; /* 与黑板一致：默认适中 */
         }
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self selector:@selector(mainWindowDidExitFullScreen:)
+                   name:NSWindowDidExitFullScreenNotification object:window];
     }
     return self;
+}
+
+- (void)dealloc
+{
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 - (NSColor *)currentPenColor
@@ -2736,11 +3031,45 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
         if (self.onActiveChange) self.onActiveChange(YES);
         return;
     }
+    if (self.pendingStartAfterFullscreenExit) return;
+
+    /* 全屏黑板：先退出全屏，等动画结束（NSWindowDidExitFullScreenNotification）再进入批注；
+       返回黑板时若原本是全屏，再恢复全屏。 */
+    if (self.mainWindow.styleMask & NSWindowStyleMaskFullScreen) {
+        self.pendingStartAfterFullscreenExit = YES;
+        self.restoreFullscreenAfterAnnotation = YES;
+        [self.mainWindow toggleFullScreen:nil];
+        __weak EN10ScreenAnnotationController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            EN10ScreenAnnotationController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (strongSelf.pendingStartAfterFullscreenExit && !strongSelf.isActive) {
+                strongSelf.pendingStartAfterFullscreenExit = NO;
+                [strongSelf startNow];
+            }
+        });
+        return;
+    }
+    [self startNow];
+}
+
+- (void)mainWindowDidExitFullScreen:(NSNotification *)note
+{
+    if (note.object != self.mainWindow) return;
+    if (!self.pendingStartAfterFullscreenExit || self.active) return;
+    self.pendingStartAfterFullscreenExit = NO;
+    [self startNow];
+}
+
+- (void)startNow
+{
+    if (self.active) return;
     [self ensureWindows];
 
     self.active = YES;
-    self.capturing = NO; /* 待批注：点笔后自动开始批注 */
-    self.activeStopKind = 0;
+    self.capturing = NO; /* 首次进入停留在「停止并清屏」：不拦屏幕、无墨迹，点笔自动开始批注 */
+    self.activeStopKind = (NSInteger)EN10AnnoTBItemStopClear;
     self.selectedTool = EN10AnnoToolPen;
     self.penColorIndex = kAnnoDefaultColorIndex; /* 批注模式笔默认红色 */
     self.penWidth = 4.0;
@@ -2755,15 +3084,132 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
     NSRect virtualFrame = EN10AnnoVirtualScreenFrame();
     [self.overlayWindow setFrame:virtualFrame display:YES];
     self.overlayWindow.ignoresMouseEvents = YES;
+    /* 先让覆盖层成为 key/main window 再收起黑板：
+       否则唯一的普通窗口一隐藏，系统会把 App 降回后台（甚至激活别的 App），
+       真实鼠标 / 触屏就再也点不到画布，只有 HID 合成事件还能穿过去。 */
     [self.overlayWindow orderFrontRegardless];
+    [self.overlayWindow makeKeyAndOrderFront:nil];
+    [self.overlayWindow makeMainWindow];
+    EN10AnnoActivateApplication();
 
+    [self.toolbarView resetIndicator];
     [self positionAndShowToolbar];
     [self refreshToolbar];
 
-    /* 收起黑板窗口，让屏幕内容露出来；悬浮底栏不受影响 */
+    /* 收起黑板窗口，让屏幕内容露出来；悬浮底栏不受影响。 */
     [self.mainWindow orderOut:nil];
+    EN10AnnoActivateApplication();
+    [self.overlayWindow orderFrontRegardless];
+    [self.overlayWindow makeKeyWindow];
+    [self.toolbarPanel orderFrontRegardless];
+
+    /* 全屏退出后的 Space 切换会把前台交还给别的 App，这里在过渡结束后再抢回一次 */
+    [self reassertActivationSoon];
 
     if (self.onActiveChange) self.onActiveChange(YES);
+}
+
+- (void)reassertActivationSoon
+{
+    __weak EN10ScreenAnnotationController *weakSelf = self;
+    void (^reassert)(void) = ^{
+        EN10ScreenAnnotationController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.isActive) return;
+        EN10AnnoActivateApplication();
+        if (strongSelf.capturing) {
+            strongSelf.overlayWindow.ignoresMouseEvents = NO;
+            [strongSelf.overlayWindow orderFrontRegardless];
+            [strongSelf.overlayWindow makeKeyAndOrderFront:nil];
+        } else {
+            [strongSelf.overlayWindow orderFrontRegardless];
+            [strongSelf.overlayWindow makeKeyWindow];
+        }
+        [strongSelf.toolbarPanel orderFrontRegardless];
+    };
+    dispatch_async(dispatch_get_main_queue(), reassert);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), reassert);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), reassert);
+}
+
+- (void)animateToolbarIn
+{
+    NSPanel *panel = self.toolbarPanel;
+    if (!panel) return;
+    NSView *root = panel.contentView;
+    self.toolbarAnimToken += 1;
+    [panel setAlphaValue:0.0];
+    [panel orderFrontRegardless];
+
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.20;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        panel.animator.alphaValue = 1.0;
+    } completionHandler:nil];
+
+    if (root) {
+        root.wantsLayer = YES;
+        CALayer *layer = root.layer;
+        layer.transform = CATransform3DIdentity;
+        /* 液态玻璃从底部凝聚成形：整体先略缩、略低，再由弹簧“弹”到位 */
+        CASpringAnimation *scale = [CASpringAnimation animationWithKeyPath:@"transform.scale"];
+        scale.fromValue = @(0.86);
+        scale.toValue = @(1.0);
+        scale.mass = 1.0;
+        scale.stiffness = 330.0;
+        scale.damping = 21.0;
+        scale.initialVelocity = 2.4;
+        scale.duration = scale.settlingDuration;
+        [layer addAnimation:scale forKey:@"en10-lg-appear-scale"];
+
+        CABasicAnimation *rise = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+        rise.fromValue = @(-9.0);
+        rise.toValue = @(0.0);
+        rise.duration = 0.44;
+        rise.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.20 :1.22 :0.36 :1.0];
+        [layer addAnimation:rise forKey:@"en10-lg-appear-rise"];
+    }
+}
+
+- (void)animateToolbarOut
+{
+    NSPanel *panel = self.toolbarPanel;
+    if (!panel || !panel.isVisible) return;
+    self.toolbarAnimToken += 1;
+    NSInteger token = self.toolbarAnimToken;
+    __weak EN10ScreenAnnotationController *weakSelf = self;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.15;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+        panel.animator.alphaValue = 0.0;
+    } completionHandler:^{
+        EN10ScreenAnnotationController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.toolbarAnimToken == token) {
+            if (!strongSelf.active) [strongSelf.toolbarPanel orderOut:nil];
+            [strongSelf.toolbarPanel setAlphaValue:1.0];
+        }
+    }];
+}
+
+- (void)enterNativeFullscreenIfNeeded
+{
+    if (self.active) return;
+    [self.mainWindow makeKeyAndOrderFront:nil];
+    EN10AnnoActivateApplication();
+    if (self.mainWindow.styleMask & NSWindowStyleMaskFullScreen) return;
+    __weak EN10ScreenAnnotationController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        EN10ScreenAnnotationController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.active) return;
+        [strongSelf.mainWindow makeKeyAndOrderFront:nil];
+        EN10AnnoActivateApplication();
+        if (!(strongSelf.mainWindow.styleMask & NSWindowStyleMaskFullScreen)) {
+            [strongSelf.mainWindow toggleFullScreen:nil];
+        }
+    });
 }
 
 - (void)enterPassthrough
@@ -2777,6 +3223,14 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
 - (void)stop
 {
     if (!self.active) return;
+    BOOL shouldRestoreFullscreen = self.restoreFullscreenAfterAnnotation;
+    self.restoreFullscreenAfterAnnotation = NO;
+    self.pendingStartAfterFullscreenExit = NO;
+
+    /* 先把黑板窗口拉回前台，再撤掉覆盖层，避免出现“一个可见窗口都没有”的瞬间 */
+    [self.mainWindow makeKeyAndOrderFront:nil];
+    EN10AnnoActivateApplication();
+
     self.active = NO;
     self.capturing = NO;
     self.activeStopKind = 0;
@@ -2788,11 +3242,35 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
 
     self.overlayWindow.ignoresMouseEvents = YES;
     [self.overlayWindow orderOut:nil];
-    [self.toolbarPanel orderOut:nil];
+    [self animateToolbarOut];
     [self.toolbarView stopIndicatorTimer];
 
-    [self.mainWindow makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    __weak EN10ScreenAnnotationController *weakSelf = self;
+    if (shouldRestoreFullscreen) {
+        /* 原本是全屏：等黑板窗口回到前台 / 退场动画结束后再进全屏（应用非激活时进全屏会被系统自动终止） */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            EN10ScreenAnnotationController *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.active) return;
+            [strongSelf.mainWindow makeKeyAndOrderFront:nil];
+            EN10AnnoActivateApplication();
+            if (!(strongSelf.mainWindow.styleMask & NSWindowStyleMaskFullScreen)) {
+                [strongSelf.mainWindow toggleFullScreen:nil];
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                EN10ScreenAnnotationController *s = weakSelf;
+                if (s && !s.active) EN10AnnoActivateApplication();
+            });
+        });
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        EN10ScreenAnnotationController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.active) return;
+        [strongSelf.mainWindow makeKeyAndOrderFront:nil];
+        EN10AnnoActivateApplication();
+    });
 
     if (self.onActiveChange) self.onActiveChange(NO);
 }
@@ -2831,7 +3309,7 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
 
     [self.toolbarPanel setFrame:NSMakeRect(round(savedRect.origin.x), round(savedRect.origin.y), size.width, size.height)
                         display:YES];
-    [self.toolbarPanel orderFrontRegardless];
+    [self animateToolbarIn];
 }
 
 - (void)saveToolbarPosition
@@ -2849,18 +3327,40 @@ static NSString *EN10AnnoGestureSensText(CGFloat v)
 
 #pragma mark - 批注状态
 
-- (void)beginCapturing
+- (void)reassertOverlayKeyForCapturing
 {
-    if (!self.active || self.capturing) return;
-    self.capturing = YES;
-    self.activeStopKind = 0;
-    self.canvasView.capturing = YES;
+    if (!self.active || !self.capturing) return;
+    /* 先真正激活 App，再让覆盖层成为 key window：
+       否则 App 还在后台时，真实鼠标拖拽与触控屏事件不会到达画布（合成事件却能到）。 */
+    EN10AnnoActivateApplication();
     self.overlayWindow.ignoresMouseEvents = NO;
-    [NSApp activateIgnoringOtherApps:YES];
+    [self.overlayWindow orderFrontRegardless];
     [self.overlayWindow makeKeyAndOrderFront:nil];
+    [self.overlayWindow makeMainWindow];
     [self.overlayWindow makeFirstResponder:self.canvasView];
     [self.canvasView applyCursor];
+}
+
+- (void)beginCapturing
+{
+    if (!self.active) return;
+    BOOL wasCapturing = self.capturing;
+    self.capturing = YES;
+    if (!wasCapturing) {
+        self.activeStopKind = 0;
+        self.canvasView.capturing = YES;
+        self.overlayWindow.ignoresMouseEvents = NO;
+    }
+    [self reassertOverlayKeyForCapturing];
     [self refreshToolbar];
+
+    /* 面板是非激活面板 / 菜单栏切换可能延后生效：下一轮 runloop 再确认一次焦点 */
+    __weak EN10ScreenAnnotationController *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        EN10ScreenAnnotationController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.active || !strongSelf.capturing) return;
+        [strongSelf reassertOverlayKeyForCapturing];
+    });
 }
 
 - (void)pauseCapturing
