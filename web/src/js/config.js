@@ -6,15 +6,15 @@ window.EN10_CONFIG = {
   name: 'ParkerEasiNote10',
   shortName: 'ParkerEasiNote',
   cnName: '快捷白板',
-  version: '10.3.5',
-  kernel: '10.3.5',
-  build: '2026.12.05',
+  version: '10.4.0',
+  kernel: '10.4.0',
+  build: '2026.12.23',
   slogan: '让板书成为画面里唯一的主角',
   /* 关于页按钮 */
   website: 'https://parkerstudioxkissice.app.workbuddy.host/?sharecode=UZYO5WR4L6',
-  github: 'https://github.com/ParkerStudio/ParkerEasiNote10',
+  github: 'https://github.com/zxjzxj0010/ParkerEasiNote-mac',
   /* 启动时静默检查更新的仓库（owner/repo）；查询失败或没有新版本都不会打扰用户 */
-  repo: 'ParkerStudio/ParkerEasiNote10',
+  repo: 'zxjzxj0010/ParkerEasiNote-mac',
   /* 交流群 */
   qq: '1129349388',
 
