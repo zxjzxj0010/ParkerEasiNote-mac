@@ -4860,11 +4860,6 @@ document.addEventListener('click', function(e){
     closeSubmenu();
 });
 
-var loginBtn = $('btn-login');
-if(loginBtn) loginBtn.onclick = function(e){
-    e.stopPropagation();
-    toast('登录功能正在接入，敬请期待', 'fa-user-circle');
-};
 var exitFileBtn = $('btn-exit-file');
 if(exitFileBtn) exitFileBtn.onclick = function(){
     if(S.mode === 'ppt' || S.mode === 'doc') exitFileMode(false);
@@ -4998,13 +4993,6 @@ function confirmExitApp(){
 
 function doExitApp(){
     if(S.cameraStream){ try{ stopCamera(); }catch(e){} }
-    try{
-        localStorage.removeItem('easinote_login');
-        localStorage.removeItem('easinote_token');
-        localStorage.removeItem('easinote_user');
-        localStorage.removeItem('easinote_userinfo');
-    }catch(e){}
-
     /* 有原生壳（EXE / APK）时交给它关；没有就老老实实关标签页 */
     try{ if(callNativeExit()) return; }catch(e){}
 
@@ -5022,7 +5010,7 @@ function doExitApp(){
 /* 尽力调用宿主提供的“关闭/退出”能力；成功返回 true */
 function callNativeExit(){
     var names = ['AndroidBridge','Android','NativeBridge','JSBridge','easinote','EasiNote','EasiNoteApp','app','App','ReactNativeWebView'];
-    var meths = ['closeApp','exitApp','finishApp','finish','logout','exit','close','killApp','shutdown'];
+    var meths = ['closeApp','exitApp','finishApp','finish','exit','close','killApp','shutdown'];
     for(var i=0;i<names.length;i++){
         var obj = null;
         try{ obj = window[names[i]]; }catch(e){ continue; }
@@ -5038,7 +5026,7 @@ function callNativeExit(){
         /* WKWebView / 通用 postMessage 桥 */
         try{
             if(obj.messageHandlers){
-                var hs = ['close','exit','logout','finish'];
+                var hs = ['close','exit','finish'];
                 for(var k=0;k<hs.length;k++){
                     if(obj.messageHandlers[hs[k]]){
                         obj.messageHandlers[hs[k]].postMessage({ action:'exit' });
@@ -5075,9 +5063,9 @@ function showExitedScreen(mode){
     el.id = 'exit-screen';
     el.innerHTML = '<div class="exit-card">' +
             '<div class="exit-ic"><i class="fas ' + (closing ? 'fa-spinner fa-spin' : 'fa-power-off') + '"></i></div>' +
-            '<div class="exit-title">' + (closing ? '正在退出…' : '已退出登录') + '</div>' +
-            '<div class="exit-sub">' + (closing ? '正在通知宿主关闭窗口' : '当前运行环境（EXE / APK 壳）不允许网页自行关闭窗口') +
-                '<br>' + (closing ? '如果窗口没有自动关闭，请稍候…' : '请点击窗口右上角关闭，或按 Alt + F4 结束程序') + '</div>' +
+            '<div class="exit-title">' + (closing ? '正在退出…' : '已退出白板') + '</div>' +
+            '<div class="exit-sub">' + (closing ? '正在通知宿主关闭窗口' : '当前运行环境不允许网页自行关闭窗口') +
+                '<br>' + (closing ? '如果窗口没有自动关闭，请稍候…' : '请点击窗口右上角关闭，或按 Command + Q 结束程序') + '</div>' +
             '<div class="exit-actions">' +
                 (closing ? '' : '<button class="exit-btn ghost" id="exit-retry">再次尝试关闭</button>') +
                 '<button class="exit-btn" id="exit-back">返回白板</button>' +

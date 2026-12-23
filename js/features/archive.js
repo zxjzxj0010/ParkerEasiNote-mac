@@ -2,7 +2,7 @@
    板书存档 + 启动页（强制模态框）
    · IndexedDB 存板书（最多 100 条），localStorage 兜底
    · 每 2 秒空闲自动存一次；pagehide 再 flush 一次
-   · 启动页 = 白板主页：新建 / 打开课件 / 打开文档 / 视频展台 + 最近板书网格
+   · 启动页 = 白板主页：新建板书 / 屏幕批注 / 打开课件 / 打开文档 / 视频展台 + 最近板书网格（无登录）
    ============================================================ */
 (function(){
   var DB_NAME = 'easinote10', STORE = 'boards', VERSION = 1;
@@ -358,10 +358,10 @@
             '<img class="sp-logo" src="assets/img/logo-pn.png" alt="ParkerEasiNote">' +
             '<span class="sp-title">ParkerEasiNote</span>' +
           '</div>' +
-          '<button class="sp-login" title="登录（暂未开放）"><i class="far fa-user-circle"></i><span>登录</span></button>' +
         '</div>' +
         '<div class="sp-actions">' +
           '<button class="sp-big primary" data-a="new"><i class="fas fa-folder-plus"></i><span>新建板书</span></button>' +
+          '<button class="sp-big" data-a="screen"><i class="fas fa-display"></i><span>屏幕批注</span></button>' +
           '<button class="sp-big" data-a="ppt"><i class="fas fa-file-powerpoint"></i><span>打开课件</span></button>' +
           '<button class="sp-big" data-a="doc"><i class="fas fa-file-invoice"></i><span>打开文档</span></button>' +
           '<button class="sp-big" data-a="cam"><i class="fas fa-camera"></i><span>视频展台</span></button>' +
@@ -373,10 +373,6 @@
     document.body.appendChild(gate);
     gate.classList.add('on');
 
-    gate.querySelector('.sp-login').onclick = function(e){
-      e.stopPropagation();
-      EN10.toast('登录功能正在接入，敬请期待', 'fa-user-circle');
-    };
     var closeBtn = gate.querySelector('#sp-close');
     if(closeBtn) closeBtn.onclick = function(e){ e.stopPropagation(); close(); };
     fitGate();
@@ -391,6 +387,15 @@
         if(a === 'cam'){
           close();
           setTimeout(function(){ var b = document.getElementById('btn-camera'); if(b) b.click(); }, 120);
+          return;
+        }
+        if(a === 'screen'){
+          if(window.EN10Screen && window.EN10Screen.isAvailable && window.EN10Screen.isAvailable()){
+            close();
+            setTimeout(function(){ if(window.EN10Screen) window.EN10Screen.start(); }, 60);
+          } else {
+            EN10.toast('屏幕批注仅支持 Mac 桌面版', 'fa-display');
+          }
           return;
         }
         /* 课件 / 文档：关掉启动页再弹文件选择 */

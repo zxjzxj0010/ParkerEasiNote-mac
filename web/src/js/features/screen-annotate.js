@@ -1,7 +1,8 @@
 /* ============================================================
    屏幕批注模式（macOS）
    · 底栏「批注屏幕」入口 → 通知 AppKit 宿主收起黑板窗口，显示全屏透明批注层
-   · 宿主悬浮工具栏里点任意画笔 / 橡皮自动开始批注；批注中底栏出现「停止批注」
+   · 宿主悬浮底栏（与黑板同款）里点画笔 / 橡皮自动开始批注；
+     停止批注分「停止并保留 / 停止并清屏 / 返回黑板」三个按钮，由宿主原生底栏完成
    · 宿主通过 window.EN10Screen.onNative / postMessage 回传状态；
      web/index.html 的 iframe 外壳负责把消息转发给真正的页面
    ============================================================ */
@@ -85,8 +86,6 @@
       entry.classList.toggle('on', active);
       entry.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
-    var stop = document.getElementById('tool-screen-stop');
-    if(stop) stop.style.display = active ? 'flex' : 'none';
   }
 
   function handleNative(msg){
@@ -120,14 +119,6 @@
       if(window.EN10Tiles && EN10Tiles.close) EN10Tiles.close(true);
       if(active) request('stop');
       else request('start');
-    });
-  }
-
-  var stopBtn = document.getElementById('tool-screen-stop');
-  if(stopBtn){
-    stopBtn.addEventListener('click', function(e){
-      e.stopPropagation();
-      request('stop');
     });
   }
 

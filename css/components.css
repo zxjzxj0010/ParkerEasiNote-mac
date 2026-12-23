@@ -1152,10 +1152,25 @@ body.theme-light #clock,body.theme-light #page-indicator{color:#1B1B1B;text-shad
 body.theme-light #clock{background:rgba(255,255,255,.7);border:1px solid rgba(0,0,0,.08)}
 
 /* ---- 底栏自适应深色蒙层（底栏背后大面积白色时） ---- */
-body.bar-dark #bottom-toolbar{background-color:rgba(22,28,26,.82)!important;border-color:rgba(255,255,255,.14)!important}
+body.bar-dark #bottom-toolbar{background-color:rgba(18,26,30,.52)!important;
+  background-image:
+    radial-gradient(ellipse 46% 92% at 16% -10%, rgba(255,255,255,.40), rgba(255,255,255,0) 68%),
+    radial-gradient(ellipse 40% 82% at 92% 112%, rgba(120,205,255,.20), rgba(120,205,255,0) 70%),
+    linear-gradient(180deg, rgba(255,255,255,.16) 0%, rgba(255,255,255,.055) 36%, rgba(255,255,255,.035) 64%, rgba(255,255,255,.11) 100%)!important;
+  background-repeat:no-repeat!important;
+  border-color:rgba(255,255,255,.30)!important;
+  box-shadow:
+    0 18px 42px rgba(0,0,0,.32),
+    0 3px 10px rgba(0,0,0,.20),
+    inset 0 1.5px 0 rgba(255,255,255,.48),
+    inset 0 -1.5px 0 rgba(255,255,255,.13),
+    inset 0 0 0 1px rgba(255,255,255,.06)!important}
 body.bar-dark #bottom-toolbar .tool-btn{color:rgba(255,255,255,.72)}
 body.bar-dark #bottom-toolbar .tool-btn.active{color:#fff}
-body.bar-dark #bottom-toolbar .tool-indicator{background:rgba(45,195,96,.92)}
+body.bar-dark #bottom-toolbar .tool-indicator{background-color:rgba(45,195,96,.94)!important;
+  background-image:
+    radial-gradient(ellipse 58% 64% at 34% 4%, rgba(255,255,255,.46), rgba(255,255,255,0) 72%),
+    linear-gradient(180deg, rgba(102,232,148,.98) 0%, rgba(45,195,96,.96) 46%, rgba(25,150,70,.98) 100%)!important}
 
 /* ---- 启动页 ---- */
 .startup-gate{position:fixed;inset:0;z-index:8900;background:rgba(10,20,16,.55);
@@ -1170,7 +1185,7 @@ body.bar-dark #bottom-toolbar .tool-indicator{background:rgba(45,195,96,.92)}
   padding:24px 28px 18px;box-sizing:border-box;display:flex;flex-direction:column;
   box-shadow:0 30px 90px rgba(0,0,0,.36);
   transform:translate(-50%,-50%) scale(var(--sp-fit,1));transform-origin:center}
-/* 竖屏版启动页：不再把横版稿缩成一条，而是 2×2 卡片 + 2 列最近板书 */
+/* 竖屏版启动页：不再把横版稿缩成一条，而是双列卡片 + 2 列最近板书 */
 .startup-gate.sp-portrait{display:flex;align-items:center;justify-content:center;padding:12px;overflow:auto}
 .startup-gate.sp-portrait .sp-modal{position:relative;left:auto;top:auto;transform:none;
   width:100%;max-width:430px;height:auto;max-height:none;overflow:hidden}
@@ -1186,10 +1201,10 @@ body.bar-dark #bottom-toolbar .tool-indicator{background:rgba(45,195,96,.92)}
 .startup-gate.sp-tiny .sp-modal{position:relative;left:auto;top:auto;transform:none;
   width:100%;max-width:660px;height:auto;max-height:none;padding:12px 15px 10px;margin:0 auto;
   display:flex;flex-direction:column;overflow:hidden}
-/* 这种高度下只够“四个按钮一行 + 一行最近板书”，竖排 2×2 会把网格挤成 0 高 */
+/* 这种高度下只够“五个按钮一行 + 一行最近板书”，竖排多行会把网格挤成 0 高 */
 .startup-gate.sp-tiny .sp-logo{width:24px;height:24px}
 .startup-gate.sp-tiny .sp-title{font-size:12.5px}
-.startup-gate.sp-tiny .sp-actions{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:8px 0 0}
+.startup-gate.sp-tiny .sp-actions{grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;margin:8px 0 0}
 .startup-gate.sp-tiny .sp-big{height:40px;font-size:11.5px;padding:0 8px;gap:5px}
 .startup-gate.sp-tiny .sp-big i{font-size:13px;flex:0 0 13px}
 .startup-gate.sp-tiny .sp-big span{overflow:hidden;text-overflow:ellipsis}
@@ -1208,16 +1223,12 @@ body.bar-dark #bottom-toolbar .tool-indicator{background:rgba(45,195,96,.92)}
 .sp-brand{display:flex;align-items:center;gap:10px}
 .sp-logo{width:40px;height:40px;display:block}
 .sp-title{font-size:15.5px;font-weight:800;color:#0E0E0E;letter-spacing:.2px}
-.sp-login{display:flex;align-items:center;gap:6px;height:34px;padding:0 12px;border-radius:17px;border:none;
-  background:#F0F2F1;color:#8A908D;font-size:12.5px;cursor:pointer}
-.sp-login i{font-size:15px}
-.sp-login:hover{background:#E7EAE8}
-.sp-actions{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0 2px;flex:0 0 auto}
+.sp-actions{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:18px 0 2px;flex:0 0 auto}
 /* 卡片改成“图标在左、文字在右”的一行，高度从 86 收到 58：
-   四个按钮排成一排更利落，也把竖排省下的高度让给最近板书网格 */
+   五个按钮排成一排更利落，也把竖排省下的高度让给最近板书网格 */
 .sp-big{height:58px;border-radius:12px;border:1px solid #E7EAE8;background:#fff;color:#1B1B1B;
   display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:9px;padding:0 14px;
-  font-size:13.5px;font-weight:700;cursor:pointer;transition:transform .14s,box-shadow .14s,border-color .14s;
+  font-size:13px;font-weight:700;cursor:pointer;transition:transform .14s,box-shadow .14s,border-color .14s;
   text-align:left;white-space:nowrap;overflow:hidden}
 .sp-big i{font-size:17px;color:#1B1B1B;flex:0 0 17px}
 .sp-big:hover{border-color:#CFD6D2;box-shadow:0 6px 18px rgba(0,0,0,.06)}
@@ -1249,8 +1260,6 @@ body.bar-dark #bottom-toolbar .tool-indicator{background:rgba(45,195,96,.92)}
 .sp-close{position:absolute;top:14px;right:14px;width:32px;height:32px;border-radius:16px;border:none;
   background:#F0F2F1;color:#8A908D;cursor:pointer;font-size:13px}
 .startup-gate.pick-only .sp-actions{display:none}
-/* 只选存档时没有“登录”的必要，隐藏它，把右上角让给关闭按钮（以前两者叠在一起） */
-.startup-gate.pick-only .sp-login{display:none}
 .startup-gate.pick-only .sp-close{display:block}
 .sp-close{display:none}
 

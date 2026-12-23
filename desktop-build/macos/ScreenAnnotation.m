@@ -1,29 +1,62 @@
 #import "ScreenAnnotation.h"
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 
 /* ============================================================
    屏幕批注（macOS）
-   参考 MacPen 的原生覆盖层思路：
-   · 一块覆盖所有屏幕的透明无边框窗口（.screenSaver 层级），负责画墨迹
-   · 一个独立的悬浮工具栏面板（层级再高 1 级），批注与间歇期都常驻屏幕
-   · 刚进入模式时处于穿透态（待批注），点任意画笔 / 橡皮自动开始批注
-   · 「停止批注」/ Esc 结束会话并把黑板窗口放回来
+   参考 MacPen 的原生覆盖层思路，同时让工具栏 / 二级面板与
+   黑板模式保持同一套视觉与交互：
+   · 全屏透明覆盖层窗口（.screenSaver 层级）负责画墨迹
+   · 独立悬浮底栏（层级 +1）：画笔 / 橡皮 / 撤销 / 清空 + 三个停止按钮
+   · 画笔、橡皮的调整放在二级面板（和黑板 .tp / #submenu 同款）
+   · 笔锋（压力 / 速度模拟 + 收锋）与橡皮（destination-out）移植自黑板绘制引擎
+   · 多指并行书写、手掌/大接触面手势橡皮、接触面积自适应阈值与逐指压力平滑
+   · 底栏与黑板一样采用 iPad 式液态玻璃视觉（高光 / 内缘 / 折射 / 玻璃指示块）
+   · 批注与间歇期工具栏都常驻屏幕；停止批注分三种：保留 / 清屏 / 返回黑板
    ============================================================ */
 
-static const CGFloat kAnnoToolbarHeight = 52.0;
-static const CGFloat kAnnoToolbarCorner = 26.0;
-static const CGFloat kAnnoToolbarItemHeight = 38.0;
-static const CGFloat kAnnoToolbarItemY = 7.0;
+static const CGFloat kAnnoToolbarHeight = 56.0;
+static const CGFloat kAnnoToolbarCorner = 28.0;
+static const CGFloat kAnnoToolbarPadding = 4.0;
+static const CGFloat kAnnoToolItemW = 56.0;
+static const CGFloat kAnnoToolItemH = 48.0;
+static const CGFloat kAnnoDividerMargin = 5.0;
 
-static const UInt32 kAnnoForwardedScrollMarker = 0x454E3130; /* 'EN10' */
+/* 与黑板 TP_COLORS 完全一致：黑、白、品牌绿、红、黄、蓝、紫、橙 */
+static const NSInteger kAnnoDefaultColorIndex = 3; /* #ff0000 红 */
 
-static NSColor *EN10AnnoColor(uint32_t rgb, CGFloat alpha)
+static NSColor *EN10AnnoRGBA(CGFloat r, CGFloat g, CGFloat b, CGFloat a)
 {
-    return [NSColor colorWithSRGBRed:((rgb >> 16) & 0xFF) / 255.0
-                               green:((rgb >> 8) & 0xFF) / 255.0
-                                blue:(rgb & 0xFF) / 255.0
-                               alpha:alpha];
+    return [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
+}
+
+static NSColor *EN10AnnoWhite(CGFloat alpha)
+{
+    return [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:alpha];
+}
+
+static NSColor *EN10AnnoColorFromHex(NSString *hex, CGFloat alpha)
+{
+    NSString *clean = hex;
+    if ([clean hasPrefix:@"#"]) clean = [clean substringFromIndex:1];
+    unsigned int value = 0;
+    if (![[NSScanner scannerWithString:clean] scanHexInt:&value]) {
+        const char *utf8 = clean.UTF8String;
+        if (utf8) value = (unsigned int)strtoul(utf8, NULL, 16);
+    }
+    return EN10AnnoRGBA((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF, alpha);
+}
+
+static NSArray<NSString *> *EN10AnnoPaletteHexes(void)
+{
+    static NSArray<NSString *> *list;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        list = @[@"#000000", @"#ffffff", @"#2DC360", @"#ff0000",
+                 @"#ffff00", @"#0000ff", @"#800080", @"#ffa500"];
+    });
+    return list;
 }
 
 static NSRect EN10AnnoVirtualScreenFrame(void)
@@ -44,51 +77,164 @@ static NSRect EN10AnnoVirtualScreenFrame(void)
     return frame;
 }
 
-/* ========== 笔与墨迹 ========== */
+/* ========== Font Awesome 图标（复用应用内置的 fa-solid-900.ttf） ========== */
 
-@interface EN10AnnoPen : NSObject
-@property (nonatomic, strong) NSColor *color;
-@property (nonatomic, assign) CGFloat width;
-@property (nonatomic, assign) CGFloat alpha;
-- (EN10AnnoPen *)copyWithWidth:(CGFloat)width;
-@end
+enum {
+    EN10FAIconPen        = 0xF304,
+    EN10FAIconEraser     = 0xF12D,
+    EN10FAIconUndo       = 0xF0E2,
+    EN10FAIconTrash      = 0xF1F8,
+    EN10FAIconPause      = 0xF04C,
+    EN10FAIconBroom      = 0xF51A,
+    EN10FAIconArrowLeft  = 0xF060,
+    EN10FAIconPin        = 0xF08D,
+    EN10FAIconClose      = 0xF00D,
+    EN10FAIconHand       = 0xF256
+};
 
-@implementation EN10AnnoPen
-+ (instancetype)penWithColor:(NSColor *)color width:(CGFloat)width alpha:(CGFloat)alpha
+static NSString *EN10AnnoIconString(uint32_t codepoint)
 {
-    EN10AnnoPen *pen = [[EN10AnnoPen alloc] init];
-    pen.color = color;
-    pen.width = width;
-    pen.alpha = alpha;
-    return pen;
+    if (codepoint > 0xFFFF) {
+        uint32_t v = codepoint - 0x10000;
+        unichar ch[2] = {(unichar)(0xD800 + (v >> 10)), (unichar)(0xDC00 + (v & 0x3FF))};
+        return [NSString stringWithCharacters:ch length:2];
+    }
+    unichar ch[1] = {(unichar)codepoint};
+    return [NSString stringWithCharacters:ch length:1];
 }
-- (EN10AnnoPen *)copyWithWidth:(CGFloat)width
-{
-    return [EN10AnnoPen penWithColor:self.color width:width alpha:self.alpha];
-}
-@end
 
-static NSArray<EN10AnnoPen *> *EN10AnnoDefaultPalette(void)
+static NSFont *EN10AnnoFAFont(CGFloat size)
 {
-    static NSArray<EN10AnnoPen *> *palette;
+    static CGFontRef cgFont = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        palette = @[
-            [EN10AnnoPen penWithColor:EN10AnnoColor(0xFF453A, 1.0) width:4.0 alpha:1.0],   /* 红 */
-            [EN10AnnoPen penWithColor:EN10AnnoColor(0xFFD60A, 1.0) width:4.5 alpha:1.0],   /* 黄 */
-            [EN10AnnoPen penWithColor:EN10AnnoColor(0x2DC360, 1.0) width:4.0 alpha:1.0],   /* 品牌绿 */
-            [EN10AnnoPen penWithColor:EN10AnnoColor(0x0A84FF, 1.0) width:4.0 alpha:1.0],   /* 蓝 */
-            [EN10AnnoPen penWithColor:EN10AnnoColor(0xFFFFFF, 1.0) width:4.0 alpha:1.0],   /* 白 */
-            [EN10AnnoPen penWithColor:EN10AnnoColor(0xFF9F0A, 1.0) width:18.0 alpha:0.45], /* 橙色荧光笔 */
-            [EN10AnnoPen penWithColor:EN10AnnoColor(0xBF5AF2, 1.0) width:18.0 alpha:0.45]  /* 紫色荧光笔 */
-        ];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+        NSBundle *bundle = [NSBundle mainBundle];
+        for (NSString *dir in @[@"www/src/vendor/fa/webfonts", @"www/vendor/fa/webfonts",
+                                @"src/vendor/fa/webfonts", @"vendor/fa/webfonts"]) {
+            NSString *p = [bundle pathForResource:@"fa-solid-900" ofType:@"ttf" inDirectory:dir];
+            if (p.length) [candidates addObject:p];
+            NSString *res = [bundle.resourcePath stringByAppendingPathComponent:
+                             [dir stringByAppendingPathComponent:@"fa-solid-900.ttf"]];
+            if (res.length) [candidates addObject:res];
+        }
+        NSString *cwd = fm.currentDirectoryPath;
+        if (cwd.length) {
+            [candidates addObject:[cwd stringByAppendingPathComponent:@"web/src/vendor/fa/webfonts/fa-solid-900.ttf"]];
+            [candidates addObject:[cwd stringByAppendingPathComponent:@"vendor/fa/webfonts/fa-solid-900.ttf"]];
+        }
+        NSString *path = nil;
+        for (NSString *c in candidates) {
+            if ([fm fileExistsAtPath:c]) { path = c; break; }
+        }
+        if (path.length == 0) return;
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) return;
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+        if (!provider) return;
+        cgFont = CGFontCreateWithDataProvider(provider);
+        CGDataProviderRelease(provider);
     });
-    return palette;
+    if (cgFont) {
+        CTFontRef ct = CTFontCreateWithGraphicsFont(cgFont, size, NULL, NULL);
+        if (ct) {
+            NSFont *font = (__bridge_transfer NSFont *)ct;
+            if (font) return font;
+        }
+    }
+    return [NSFont systemFontOfSize:size weight:NSFontWeightSemibold];
+}
+
+static void EN10AnnoDrawText(NSString *text, NSRect rect, NSFont *font, NSColor *color,
+                             NSTextAlignment alignment, CGFloat kern)
+{
+    if (text.length == 0) return;
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.alignment = alignment;
+    para.lineBreakMode = NSLineBreakByClipping;
+    NSMutableDictionary *attrs = [@{
+        NSFontAttributeName: font,
+        NSForegroundColorAttributeName: color,
+        NSParagraphStyleAttributeName: para
+    } mutableCopy];
+    if (fabs(kern) > 0.001) attrs[NSKernAttributeName] = @(kern);
+    NSSize size = [text sizeWithAttributes:attrs];
+    CGFloat y = rect.origin.y + (rect.size.height - size.height) / 2.0;
+    [text drawInRect:NSMakeRect(rect.origin.x, y, rect.size.width, size.height) withAttributes:attrs];
+}
+
+static void EN10AnnoDrawIcon(uint32_t codepoint, NSRect rect, NSColor *color, CGFloat size)
+{
+    NSFont *font = EN10AnnoFAFont(size);
+    CTFontRef ct = (__bridge CTFontRef)font;
+    UniChar ch = (UniChar)(codepoint & 0xFFFF);
+    CGGlyph glyph = 0;
+    if (ct && CTFontGetGlyphsForCharacters(ct, &ch, &glyph, 1) && glyph != 0) {
+        CGRect bbox = CTFontGetBoundingRectsForGlyphs(ct, kCTFontOrientationHorizontal, &glyph, NULL, 1);
+        CGContextRef cg = [NSGraphicsContext currentContext].CGContext;
+        if (cg) {
+            CGContextSaveGState(cg);
+            CGContextSetTextMatrix(cg, CGAffineTransformIdentity);
+            CGContextSetFillColorWithColor(cg, color.CGColor);
+            CGPoint pos = CGPointMake(NSMidX(rect) - bbox.size.width / 2.0 - bbox.origin.x,
+                                      NSMidY(rect) - bbox.size.height / 2.0 - bbox.origin.y);
+            CTFontDrawGlyphs(ct, &glyph, &pos, 1, cg);
+            CGContextRestoreGState(cg);
+            return;
+        }
+    }
+    NSString *fallback = EN10AnnoIconString(codepoint);
+    NSDictionary *attrs = @{NSFontAttributeName: font, NSForegroundColorAttributeName: color};
+    NSSize sz = [fallback sizeWithAttributes:attrs];
+    [fallback drawAtPoint:NSMakePoint(NSMidX(rect) - sz.width / 2.0, NSMidY(rect) - sz.height / 2.0)
+           withAttributes:attrs];
+}
+
+/* 图标绕中心旋转绘制（画笔面板图钉的 -18° 姿态） */
+static void EN10AnnoDrawIconRotated(uint32_t codepoint, NSPoint center, NSColor *color, CGFloat size, CGFloat angleDeg)
+{
+    CGContextRef cg = [NSGraphicsContext currentContext].CGContext;
+    if (!cg) return;
+    CGContextSaveGState(cg);
+    CGContextTranslateCTM(cg, center.x, center.y);
+    CGContextRotateCTM(cg, angleDeg * M_PI / 180.0);
+    EN10AnnoDrawIcon(codepoint, NSMakeRect(-size, -size, size * 2.0, size * 2.0), color, size);
+    CGContextRestoreGState(cg);
+}
+
+/* ========== 墨迹模型 ========== */
+
+typedef struct {
+    CGFloat x;
+    CGFloat y;
+    CGFloat pressure;
+} EN10AnnoPt;
+
+static inline EN10AnnoPt EN10AnnoMakePt(CGFloat x, CGFloat y, CGFloat pressure)
+{
+    EN10AnnoPt pt;
+    pt.x = x;
+    pt.y = y;
+    pt.pressure = pressure;
+    return pt;
+}
+
+static inline CGFloat EN10AnnoClampPressure(CGFloat pressure)
+{
+    if (isnan(pressure)) pressure = 0.5;
+    return MAX(0.08, MIN(1.0, pressure));
 }
 
 @interface EN10AnnoStroke : NSObject
-@property (nonatomic, strong) NSMutableArray<NSValue *> *points;
-@property (nonatomic, strong) EN10AnnoPen *pen;
+@property (nonatomic, assign) BOOL isEraser;
+@property (nonatomic, strong) NSColor *color;
+@property (nonatomic, assign) CGFloat thickness;
+@property (nonatomic, strong) NSMutableData *points;
+- (void)addPoint:(EN10AnnoPt)pt;
+- (NSUInteger)pointCount;
+- (const EN10AnnoPt *)pointBytes;
+- (EN10AnnoPt)lastPoint;
 @end
 
 @implementation EN10AnnoStroke
@@ -96,114 +242,340 @@ static NSArray<EN10AnnoPen *> *EN10AnnoDefaultPalette(void)
 {
     self = [super init];
     if (self) {
-        _points = [NSMutableArray array];
+        _points = [NSMutableData data];
+        _thickness = 4.0;
     }
     return self;
 }
+- (void)addPoint:(EN10AnnoPt)pt
+{
+    [self.points appendBytes:&pt length:sizeof(pt)];
+}
+- (NSUInteger)pointCount
+{
+    return self.points.length / sizeof(EN10AnnoPt);
+}
+- (const EN10AnnoPt *)pointBytes
+{
+    return (const EN10AnnoPt *)self.points.bytes;
+}
+- (EN10AnnoPt)lastPoint
+{
+    NSUInteger count = self.pointCount;
+    if (count == 0) return EN10AnnoMakePt(0, 0, 0.5);
+    return self.pointBytes[count - 1];
+}
 @end
 
-static void EN10AnnoDrawStroke(EN10AnnoStroke *stroke)
+/* 变宽丝带笔迹：精确移植黑板 drawInkStroke（抽稀 / 起笔渐入 / 末端收锋 / 法线轮廓 / 圆帽） */
+static void EN10AnnoDrawRibbon(CGContextRef cg, EN10AnnoStroke *stroke)
 {
-    NSArray<NSValue *> *points = stroke.points;
-    if (points.count == 0) return;
-    EN10AnnoPen *pen = stroke.pen;
+    NSUInteger count = stroke.pointCount;
+    if (count == 0) return;
+    const EN10AnnoPt *pts = stroke.pointBytes;
+    CGFloat base = MAX(0.8, stroke.thickness);
 
-    if (points.count == 1) {
-        NSPoint p = points[0].pointValue;
-        CGFloat d = MAX(1.5, pen.width);
-        NSRect dot = NSMakeRect(p.x - d / 2.0, p.y - d / 2.0, d, d);
-        [[pen.color colorWithAlphaComponent:pen.alpha] setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
+    if (count == 1) {
+        CGFloat r0 = MAX(0.7, base * (0.35 + EN10AnnoClampPressure(pts[0].pressure) * 0.55));
+        CGContextBeginPath(cg);
+        CGContextAddArc(cg, pts[0].x, pts[0].y, r0, 0, M_PI * 2.0, 0);
+        CGContextFillPath(cg);
         return;
     }
 
-    NSBezierPath *path = [NSBezierPath bezierPath];
-    path.lineCapStyle = NSLineCapStyleRound;
-    path.lineJoinStyle = NSLineJoinStyleRound;
-    path.lineWidth = MAX(1.2, pen.width);
-    [path moveToPoint:points[0].pointValue];
-
-    if (points.count == 2) {
-        [path lineToPoint:points[1].pointValue];
-    } else {
-        /* 与 MacPen 相同：相邻采样点取中点做二次曲线，转折更顺滑 */
-        for (NSUInteger i = 1; i + 1 < points.count; i++) {
-            NSPoint current = points[i].pointValue;
-            NSPoint next = points[i + 1].pointValue;
-            NSPoint mid = NSMakePoint((current.x + next.x) / 2.0, (current.y + next.y) / 2.0);
-            [path curveToPoint:mid controlPoint1:current controlPoint2:current];
+    /* 1. 抽稀：去掉 0.4px 内的冗余采样 */
+    EN10AnnoPt *q = (EN10AnnoPt *)malloc(sizeof(EN10AnnoPt) * (count + 2));
+    if (!q) return;
+    NSUInteger n = 0;
+    q[n++] = pts[0];
+    for (NSUInteger i = 1; i < count; i++) {
+        EN10AnnoPt pp = pts[i];
+        EN10AnnoPt *last = &q[n - 1];
+        CGFloat dx = pp.x - last->x, dy = pp.y - last->y;
+        if (dx * dx + dy * dy < 0.16) {
+            last->pressure = EN10AnnoClampPressure(pp.pressure);
+            continue;
         }
-        [path lineToPoint:points.lastObject.pointValue];
+        q[n++] = pp;
+    }
+    if (n == 1) {
+        q[1] = q[0];
+        q[1].x += 0.01;
+        q[1].y += 0.01;
+        q[1].pressure = EN10AnnoClampPressure(q[0].pressure);
+        n = 2;
     }
 
-    [[pen.color colorWithAlphaComponent:pen.alpha] setStroke];
-    [path stroke];
+    CGFloat *half = (CGFloat *)malloc(sizeof(CGFloat) * n);
+    CGFloat *nx = (CGFloat *)malloc(sizeof(CGFloat) * n);
+    CGFloat *ny = (CGFloat *)malloc(sizeof(CGFloat) * n);
+    if (!half || !nx || !ny) {
+        free(q); free(half); free(nx); free(ny);
+        return;
+    }
+
+    for (NSUInteger j = 0; j < n; j++) {
+        CGFloat t = (CGFloat)j / (CGFloat)(n - 1);
+        CGFloat taper = 1.0;
+        if (t > 0.88) taper = 1.0 - ((t - 0.88) / 0.12) * 0.42;
+        if (t < 0.08) taper *= 0.62 + (t / 0.08) * 0.38;
+        CGFloat w = base * (0.42 + EN10AnnoClampPressure(q[j].pressure) * 0.78) * taper;
+        half[j] = MAX(0.62, w / 2.0);
+    }
+
+    /* 2. 法线（中心差分） */
+    for (NSUInteger m = 0; m < n; m++) {
+        EN10AnnoPt a = q[m == 0 ? 0 : m - 1];
+        EN10AnnoPt b = q[m + 1 >= n ? n - 1 : m + 1];
+        CGFloat vx = b.x - a.x, vy = b.y - a.y;
+        CGFloat len = sqrt(vx * vx + vy * vy);
+        if (len < 0.0001) len = 1.0;
+        nx[m] = -vy / len;
+        ny[m] = vx / len;
+    }
+
+    /* 3. 轮廓：左正向 -> 右端 -> 右反向 -> 闭合 */
+    CGContextBeginPath(cg);
+    CGContextMoveToPoint(cg, q[0].x + nx[0] * half[0], q[0].y + ny[0] * half[0]);
+    for (NSUInteger k1 = 1; k1 + 1 < n; k1++) {
+        CGFloat cx1 = q[k1].x + nx[k1] * half[k1];
+        CGFloat cy1 = q[k1].y + ny[k1] * half[k1];
+        CGFloat ex1 = q[k1 + 1].x + nx[k1 + 1] * half[k1 + 1];
+        CGFloat ey1 = q[k1 + 1].y + ny[k1 + 1] * half[k1 + 1];
+        CGContextAddQuadCurveToPoint(cg, cx1, cy1, (cx1 + ex1) / 2.0, (cy1 + ey1) / 2.0);
+    }
+    CGContextAddLineToPoint(cg, q[n - 1].x + nx[n - 1] * half[n - 1],
+                            q[n - 1].y + ny[n - 1] * half[n - 1]);
+    CGContextAddLineToPoint(cg, q[n - 1].x - nx[n - 1] * half[n - 1],
+                            q[n - 1].y - ny[n - 1] * half[n - 1]);
+    for (NSInteger k2 = (NSInteger)n - 2; k2 > 0; k2--) {
+        CGFloat cx2 = q[k2].x - nx[k2] * half[k2];
+        CGFloat cy2 = q[k2].y - ny[k2] * half[k2];
+        CGFloat ex2 = q[k2 - 1].x - nx[k2 - 1] * half[k2 - 1];
+        CGFloat ey2 = q[k2 - 1].y - ny[k2 - 1] * half[k2 - 1];
+        CGContextAddQuadCurveToPoint(cg, cx2, cy2, (cx2 + ex2) / 2.0, (cy2 + ey2) / 2.0);
+    }
+    CGContextClosePath(cg);
+    CGContextFillPath(cg);
+
+    /* 两端圆帽 */
+    CGFloat rStart = MIN(half[0], (n > 1 ? half[1] : half[0]) * 1.05);
+    CGContextBeginPath(cg);
+    CGContextAddArc(cg, q[0].x, q[0].y, rStart, 0, M_PI * 2.0, 0);
+    CGContextFillPath(cg);
+    CGContextBeginPath(cg);
+    CGContextAddArc(cg, q[n - 1].x, q[n - 1].y, half[n - 1], 0, M_PI * 2.0, 0);
+    CGContextFillPath(cg);
+
+    free(q); free(half); free(nx); free(ny);
 }
 
-/* ========== 控制器内部接口（供画布与工具栏调用） ========== */
+static void EN10AnnoDrawStroke(CGContextRef cg, EN10AnnoStroke *stroke)
+{
+    if (!cg || !stroke) return;
+    NSUInteger count = stroke.pointCount;
+    if (count == 0) return;
+
+    CGContextSaveGState(cg);
+    CGContextSetLineCap(cg, kCGLineCapRound);
+    CGContextSetLineJoin(cg, kCGLineJoinRound);
+    CGContextSetAllowsAntialiasing(cg, true);
+    CGContextSetShouldAntialias(cg, true);
+
+    if (stroke.isEraser) {
+        /* 与黑板一致：destination-out 擦除，支持部分擦除与撤销 */
+        const EN10AnnoPt *pts = stroke.pointBytes;
+        CGFloat size = MAX(1.0, stroke.thickness);
+        CGContextSetBlendMode(cg, kCGBlendModeDestinationOut);
+        CGContextSetRGBFillColor(cg, 0, 0, 0, 1);
+        CGContextSetRGBStrokeColor(cg, 0, 0, 0, 1);
+        if (count == 1) {
+            CGContextFillEllipseInRect(cg, CGRectMake(pts[0].x - size / 2.0, pts[0].y - size / 2.0, size, size));
+        } else {
+            CGContextBeginPath(cg);
+            CGContextMoveToPoint(cg, pts[0].x, pts[0].y);
+            for (NSUInteger i = 1; i < count; i++) {
+                CGContextAddLineToPoint(cg, pts[i].x, pts[i].y);
+            }
+            CGContextSetLineWidth(cg, size);
+            CGContextStrokePath(cg);
+        }
+    } else {
+        NSColor *color = [stroke.color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+        if (!color) color = stroke.color ?: [NSColor redColor];
+        CGFloat r = 0, g = 0, b = 0, a = 1;
+        [color getRed:&r green:&g blue:&b alpha:&a];
+        CGContextSetBlendMode(cg, kCGBlendModeNormal);
+        CGContextSetRGBFillColor(cg, r, g, b, a);
+        EN10AnnoDrawRibbon(cg, stroke);
+    }
+    CGContextRestoreGState(cg);
+}
+
+/* ========== 控制器内部接口 ========== */
 
 @class EN10AnnoCanvasView;
-@class EN10AnnoToolbarPanel;
 @class EN10AnnoToolbarView;
+@class EN10AnnoPanelView;
+
+typedef NS_ENUM(NSInteger, EN10AnnoPanelKind) {
+    EN10AnnoPanelKindPen = 0,
+    EN10AnnoPanelKindEraser = 1
+};
+
+typedef NS_ENUM(NSInteger, EN10AnnoTool) {
+    EN10AnnoToolPen = 0,
+    EN10AnnoToolEraser = 1
+};
+
+typedef NS_ENUM(NSInteger, EN10AnnoPointerKind) {
+    EN10AnnoPointerMouse = 0,
+    EN10AnnoPointerTouch = 1,
+    EN10AnnoPointerPen = 2
+};
 
 @interface EN10ScreenAnnotationController () <NSWindowDelegate>
 @property (nonatomic, weak, readwrite, nullable) NSWindow *mainWindow;
 @property (nonatomic, assign, readwrite, getter=isActive) BOOL active;
-@property (nonatomic, assign, readwrite) BOOL capturing;
-@property (nonatomic, assign, readwrite) NSInteger penIndex;
-@property (nonatomic, assign, readwrite) BOOL eraserSelected;
-@property (nonatomic, assign, readwrite) BOOL inkVisible;
-@property (nonatomic, assign) CGFloat brushScale;
-@property (nonatomic, strong, readwrite) NSArray<EN10AnnoPen *> *palette;
+@property (nonatomic, assign) BOOL capturing;
+@property (nonatomic, assign) EN10AnnoTool selectedTool;
+@property (nonatomic, assign) NSInteger penColorIndex;
+@property (nonatomic, assign) CGFloat penWidth;
+@property (nonatomic, assign) CGFloat eraserSize;
+@property (nonatomic, assign) BOOL gestureEraser;
+@property (nonatomic, assign) CGFloat gestureSens;
+@property (nonatomic, assign) CGFloat contactBase;
 @property (nonatomic, strong) NSWindow *overlayWindow;
 @property (nonatomic, strong) EN10AnnoCanvasView *canvasView;
-@property (nonatomic, strong) EN10AnnoToolbarPanel *toolbarPanel;
+@property (nonatomic, strong) NSPanel *toolbarPanel;
 @property (nonatomic, strong) EN10AnnoToolbarView *toolbarView;
+@property (nonatomic, strong) NSPanel *secondaryPanel;
+@property (nonatomic, strong) EN10AnnoPanelView *panelView;
+@property (nonatomic, assign) BOOL panelOpen;
+@property (nonatomic, assign) BOOL panelPinned;
+@property (nonatomic, assign) EN10AnnoPanelKind panelKind;
 @property (nonatomic, assign) BOOL hasBuiltWindows;
-- (BOOL)hasStrokes;
-- (void)selectPenFromToolbar:(NSInteger)index;
-- (void)selectEraserFromToolbar;
-- (void)widthDownFromToolbar;
-- (void)widthUpFromToolbar;
-- (void)undoFromToolbar;
-- (void)clearFromToolbar;
-- (void)toggleInkFromToolbar;
-- (void)togglePassthroughFromToolbar;
-- (void)stopFromToolbar;
-- (void)canvasStrokesDidChange;
+
+- (NSColor *)currentPenColor;
+@property (nonatomic, assign, readonly) BOOL eraserSelected;
+- (BOOL)canUndoInk;
+- (BOOL)hasInk;
+- (void)beginCapturing;
+- (void)pauseCapturing;
+- (void)toolbarSelectPen;
+- (void)toolbarSelectEraser;
+- (void)toolbarUndo;
+- (void)toolbarClear;
+- (void)toolbarStopKeep;
+- (void)toolbarStopClear;
+- (void)toolbarReturnToBoard;
+- (void)selectPenColorAtIndex:(NSInteger)index;
+- (void)setPenWidthValue:(CGFloat)value;
+- (void)setEraserSizeValue:(CGFloat)value;
+- (void)setGestureEraserEnabled:(BOOL)enabled;
+- (void)toggleGestureEraser;
+- (void)setGestureSensitivityValue:(CGFloat)value;
+- (CGFloat)gestureThreshold;
+- (void)noteContactSize:(CGFloat)contactSize;
+- (BOOL)shouldGestureEraseWithContactSize:(CGFloat)contactSize kind:(EN10AnnoPointerKind)kind;
+- (CGFloat)gestureEraseWidthWithContactSize:(CGFloat)contactSize;
+- (void)eraserPanelClearAll;
+- (void)togglePanelPin;
+- (void)closeSecondaryPanel;
+- (void)closeTransientPanel;
+- (void)canvasInkDidChange;
 @end
 
 /* ========== 画布：全屏透明批注层 ========== */
 
-@interface EN10AnnoWindow : NSWindow
+@interface EN10AnnoOverlayWindow : NSWindow
 @end
-
-@implementation EN10AnnoWindow
+@implementation EN10AnnoOverlayWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
-@interface EN10AnnoCanvasView : NSView
+@interface EN10AnnoPanel : NSPanel
+@end
+@implementation EN10AnnoPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+static NSString *EN10AnnoTouchKey(NSTouch *touch)
+{
+    if (touch.identity) return [NSString stringWithFormat:@"touch-%@", touch.identity];
+    return [NSString stringWithFormat:@"touch-anon-%p", touch];
+}
+
+/* 与黑板 S.touches 中的单条记录一一对应：
+   每个 pointer 独立保存平滑坐标 / 速度 / 压力 / 手势橡皮标记，互不串线 */
+@interface EN10AnnoPointerRec : NSObject
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, assign) EN10AnnoPointerKind kind;
+@property (nonatomic, strong) EN10AnnoStroke *stroke;
+@property (nonatomic, assign) CGFloat smoothX, smoothY;
+@property (nonatomic, assign) CGFloat lastX, lastY;
+@property (nonatomic, assign) CGFloat lastT, lastV;
+@property (nonatomic, assign) BOOL gesture;
+@property (nonatomic, assign) CGFloat eraseW;
+@property (nonatomic, assign) CGFloat ringX, ringY;
+@property (nonatomic, assign) BOOL palm;
+@property (nonatomic, strong) NSMutableSet<NSString *> *memberKeys;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *memberPoints;
+@end
+@implementation EN10AnnoPointerRec
+@end
+
+@class EN10AnnoCanvasView;
+
+/* Sidecar / 触控屏的直接触控在 macOS 上只通过手势识别器派发（不经过 mouseDown 响应链） */
+@interface EN10AnnoTouchGestureRecognizer : NSGestureRecognizer
+@property (nonatomic, weak) EN10AnnoCanvasView *canvas;
+@property (nonatomic, strong) NSMutableSet<NSString *> *activeKeys;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSValue *> *lastPoints;
+- (instancetype)initWithCanvas:(EN10AnnoCanvasView *)canvas;
+- (void)abortTracking;
+@end
+
+@interface EN10AnnoCanvasView : NSView <NSGestureRecognizerDelegate>
 @property (nonatomic, weak) EN10ScreenAnnotationController *controller;
 @property (nonatomic, assign) BOOL capturing;
-@property (nonatomic, assign) BOOL inkVisible;
-@property (nonatomic, assign) BOOL usingEraser;
-@property (nonatomic, assign) NSInteger penIndex;
-@property (nonatomic, assign) CGFloat brushScale;
+@property (nonatomic, strong) EN10AnnoTouchGestureRecognizer *touchRecognizer;
 @property (nonatomic, strong, readonly) NSMutableArray<EN10AnnoStroke *> *strokes;
+@property (nonatomic, assign, readonly) BOOL canUndoInk;
+@property (nonatomic, assign, readonly) BOOL hasInk;
+@property (nonatomic, assign, readonly) NSUInteger activePointerCount;
 - (void)resetInk;
-- (BOOL)hasAnyStroke;
-- (void)undoLastStroke;
-- (void)clearInk;
-- (void)selectPenIndex:(NSInteger)index;
-- (void)selectEraserTool;
-- (void)applyCurrentCursor;
-- (void)notifyStrokesChanged;
+- (void)undoStroke;
+- (void)clearInkUndoable;
+- (void)clearInkAndHistory;
+- (void)applyCursor;
+- (void)invalidateCursorCache;
+- (void)finishAllActiveStrokes;
+- (void)finishAllTouchStrokes;
+- (NSPoint)pointForTouch:(NSTouch *)touch;
+
+/* 统一指针输入：鼠标 / 压感笔 / 直接触控 / 测试都走这一套黑板同款算法 */
+- (void)beginPointerWithID:(NSString *)key point:(NSPoint)point kind:(EN10AnnoPointerKind)kind
+              contactSize:(CGFloat)contactSize timestampMs:(CGFloat)now
+                 pressure:(CGFloat)nativePressure hasNativePressure:(BOOL)hasNativePressure;
+- (void)movePointerWithID:(NSString *)key point:(NSPoint)point timestampMs:(CGFloat)now
+                 pressure:(CGFloat)nativePressure hasNativePressure:(BOOL)hasNativePressure;
+- (void)endPointerWithID:(NSString *)key point:(NSPoint)point timestampMs:(CGFloat)now;
+- (void)handleDirectTouchesBegan:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now;
+- (void)handleDirectTouchesMoved:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now;
+- (void)handleDirectTouchesEnded:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now cancelled:(BOOL)cancelled;
 @end
 
 @interface EN10AnnoCanvasView ()
 @property (nonatomic, strong, readwrite) NSMutableArray<EN10AnnoStroke *> *strokes;
-@property (nonatomic, strong) EN10AnnoStroke *currentStroke;
+@property (nonatomic, strong) NSMutableArray<NSArray<EN10AnnoStroke *> *> *history;
+@property (nonatomic, assign) NSInteger historyIndex;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, EN10AnnoPointerRec *> *pointerRecs;
+@property (nonatomic, strong) NSMutableArray<NSString *> *pointerOrder;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *touchKeyToRecKey;
+@property (nonatomic, assign) NSInteger palmCounter;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSCursor *> *cursorCache;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
 @end
@@ -215,312 +587,616 @@ static void EN10AnnoDrawStroke(EN10AnnoStroke *stroke)
     self = [super initWithFrame:frameRect];
     if (self) {
         _strokes = [NSMutableArray array];
+        _history = [NSMutableArray arrayWithObject:@[]];
+        _historyIndex = 0;
+        _pointerRecs = [NSMutableDictionary dictionary];
+        _pointerOrder = [NSMutableArray array];
+        _touchKeyToRecKey = [NSMutableDictionary dictionary];
+        _palmCounter = 0;
         _cursorCache = [NSMutableDictionary dictionary];
-        _inkVisible = YES;
-        _penIndex = 0;
-        _brushScale = 1.0;
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
     }
     return self;
 }
 
+- (void)dealloc
+{
+    if (_touchRecognizer) {
+        _touchRecognizer.delegate = nil;
+        _touchRecognizer.enabled = NO;
+    }
+}
+
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (BOOL)isOpaque { return NO; }
 
-- (void)updateTrackingAreas
+- (BOOL)canUndoInk { return self.historyIndex > 0; }
+- (BOOL)hasInk { return self.strokes.count > 0; }
+- (NSUInteger)activePointerCount { return self.pointerRecs.count; }
+
+- (void)setCapturing:(BOOL)capturing
 {
-    [super updateTrackingAreas];
-    if (self.trackingArea) [self removeTrackingArea:self.trackingArea];
-    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
-                                 NSTrackingActiveAlways | NSTrackingInVisibleRect;
-    self.trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
-    [self addTrackingArea:self.trackingArea];
+    if (_capturing == capturing) return;
+    _capturing = capturing;
+    if (!capturing) {
+        /* 与黑板失焦/切页一致：把已经落下的笔迹正常收笔，不丢墨 */
+        [self finishAllActiveStrokes];
+        self.touchRecognizer.enabled = NO;
+        [self.touchRecognizer abortTracking];
+    } else {
+        self.touchRecognizer.enabled = YES;
+    }
+}
+
+- (void)pushHistorySnapshot
+{
+    if (self.historyIndex + 1 < (NSInteger)self.history.count) {
+        [self.history removeObjectsInRange:NSMakeRange(self.historyIndex + 1,
+                                                        self.history.count - self.historyIndex - 1)];
+    }
+    [self.history addObject:[self.strokes copy]];
+    self.historyIndex = (NSInteger)self.history.count - 1;
+}
+
+- (void)discardActivePointers
+{
+    [self.pointerRecs removeAllObjects];
+    [self.pointerOrder removeAllObjects];
+    [self.touchKeyToRecKey removeAllObjects];
+    [self.touchRecognizer abortTracking];
 }
 
 - (void)resetInk
 {
+    [self discardActivePointers];
     [self.strokes removeAllObjects];
-    self.currentStroke = nil;
-    self.inkVisible = YES;
+    [self.history removeAllObjects];
+    [self.history addObject:@[]];
+    self.historyIndex = 0;
     [self setNeedsDisplay:YES];
 }
 
-- (BOOL)hasAnyStroke
+- (void)undoStroke
 {
-    return self.strokes.count > 0 || self.currentStroke != nil;
-}
-
-- (void)undoLastStroke
-{
-    if (self.strokes.count == 0) return;
-    [self.strokes removeLastObject];
-    [self notifyStrokesChanged];
+    if (self.historyIndex <= 0) return;
+    [self discardActivePointers];
+    self.historyIndex--;
+    NSArray<EN10AnnoStroke *> *snap = self.history[(NSUInteger)self.historyIndex];
+    self.strokes = [snap mutableCopy];
+    [self.controller canvasInkDidChange];
     [self setNeedsDisplay:YES];
 }
 
-- (void)clearInk
+- (void)clearInkUndoable
 {
-    if (self.strokes.count == 0 && self.currentStroke == nil) return;
+    if (self.strokes.count == 0) {
+        [self discardActivePointers];
+        return;
+    }
+    [self discardActivePointers];
     [self.strokes removeAllObjects];
-    self.currentStroke = nil;
-    [self notifyStrokesChanged];
+    [self pushHistorySnapshot];
+    [self.controller canvasInkDidChange];
     [self setNeedsDisplay:YES];
 }
 
-- (void)notifyStrokesChanged
+- (void)clearInkAndHistory
 {
-    [self.controller canvasStrokesDidChange];
+    [self resetInk];
+    [self.controller canvasInkDidChange];
 }
 
-- (void)selectPenIndex:(NSInteger)index
-{
-    NSInteger count = (NSInteger)self.controller.palette.count;
-    if (count <= 0) return;
-    self.penIndex = MAX(0, MIN(count - 1, index));
-    self.usingEraser = NO;
-    [self applyCurrentCursor];
-    [self setNeedsDisplay:YES];
-}
+/* ---- 光标：画笔为十字准星；橡皮与黑板一致为圆形橡皮光标 ---- */
 
-- (void)selectEraserTool
+- (NSCursor *)eraserCursorWithDiameter:(CGFloat)diameter
 {
-    self.usingEraser = YES;
-    [self applyCurrentCursor];
-    [self setNeedsDisplay:YES];
-}
-
-- (EN10AnnoPen *)currentPen
-{
-    NSArray<EN10AnnoPen *> *palette = self.controller.palette;
-    if (palette.count == 0) return nil;
-    NSInteger idx = MAX(0, MIN((NSInteger)palette.count - 1, self.penIndex));
-    return palette[(NSUInteger)idx];
-}
-
-/* ---- 光标：笔用带颜色圆环，橡皮用黑白圆环 ---- */
-
-- (NSCursor *)ringCursorWithColor:(NSColor *)color diameter:(CGFloat)diameter
-{
-    diameter = MAX(16.0, MIN(56.0, diameter));
-    NSColor *rgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: color;
-    NSString *key = [NSString stringWithFormat:@"ring-%.1f-%.0f-%.0f-%.0f",
-                     diameter, rgb.redComponent * 255.0, rgb.greenComponent * 255.0, rgb.blueComponent * 255.0];
+    CGFloat dim = MAX(12.0, MIN(240.0, round(diameter)));
+    NSString *key = [NSString stringWithFormat:@"eraser-%.0f", dim];
     NSCursor *cached = self.cursorCache[key];
     if (cached) return cached;
 
-    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(diameter, diameter)];
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(dim, dim)];
     [image lockFocus];
-    NSRect outer = NSMakeRect(1.5, 1.5, diameter - 3.0, diameter - 3.0);
-    NSBezierPath *shadow = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(outer, -1.0, -1.0)];
-    [[NSColor colorWithWhite:0.0 alpha:0.38] setStroke];
-    shadow.lineWidth = 3.0;
-    [shadow stroke];
-    NSBezierPath *white = [NSBezierPath bezierPathWithOvalInRect:outer];
-    [[NSColor whiteColor] setStroke];
-    white.lineWidth = 2.0;
-    [white stroke];
-    NSBezierPath *inner = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(outer, 2.2, 2.2)];
-    [[color colorWithAlphaComponent:1.0] setStroke];
-    inner.lineWidth = 1.6;
-    [inner stroke];
-    NSRect dot = NSMakeRect(diameter / 2.0 - 1.1, diameter / 2.0 - 1.1, 2.2, 2.2);
-    [[NSColor whiteColor] setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
+    NSRect outer = NSMakeRect(1.0, 1.0, dim - 2.0, dim - 2.0);
+    NSBezierPath *shadowPath = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(outer, -0.5, -0.5)];
+    [[NSColor colorWithWhite:0.0 alpha:0.22] setStroke];
+    shadowPath.lineWidth = 3.0;
+    [shadowPath stroke];
+    NSBezierPath *disc = [NSBezierPath bezierPathWithOvalInRect:outer];
+    [[NSColor colorWithWhite:1.0 alpha:0.28] setFill];
+    [disc fill];
+    [[NSColor colorWithSRGBRed:0.6 green:0.6 blue:0.6 alpha:1.0] setStroke];
+    disc.lineWidth = 2.0;
+    [disc stroke];
     [image unlockFocus];
 
-    NSCursor *cursor = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(diameter / 2.0, diameter / 2.0)];
+    NSCursor *cursor = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(dim / 2.0, dim / 2.0)];
     if (cursor) self.cursorCache[key] = cursor;
     return cursor ?: [NSCursor crosshairCursor];
 }
 
-- (NSCursor *)cursorForCurrentTool
+- (NSCursor *)currentCursor
 {
-    if (self.usingEraser) {
-        return [self ringCursorWithColor:[NSColor colorWithWhite:0.1 alpha:1.0] diameter:26.0];
+    if (self.controller.eraserSelected) {
+        return [self eraserCursorWithDiameter:self.controller.eraserSize];
     }
-    EN10AnnoPen *pen = [self currentPen];
-    if (!pen) return [NSCursor crosshairCursor];
-    CGFloat diameter = MAX(20.0, MIN(48.0, pen.width * self.brushScale + 10.0));
-    return [self ringCursorWithColor:pen.color diameter:diameter];
+    return [NSCursor crosshairCursor];
+}
+
+- (void)invalidateCursorCache
+{
+    [self.cursorCache removeAllObjects];
+}
+
+- (void)applyCursor
+{
+    [self.window invalidateCursorRectsForView:self];
+    if (self.capturing) {
+        [[self currentCursor] set];
+    }
 }
 
 - (void)resetCursorRects
 {
     [super resetCursorRects];
     if (self.capturing) {
-        [self addCursorRect:self.bounds cursor:[self cursorForCurrentTool]];
-    }
-}
-
-- (void)applyCurrentCursor
-{
-    [self.window invalidateCursorRectsForView:self];
-    if (self.capturing) {
-        [[self cursorForCurrentTool] set];
+        [self addCursorRect:self.bounds cursor:[self currentCursor]];
     }
 }
 
 /* ---- 绘制 ---- */
 
+- (void)drawEraserRingForRec:(EN10AnnoPointerRec *)rec cg:(CGContextRef)cg
+{
+    CGFloat diameter = MAX(12.0, MIN(240.0, rec.eraseW));
+    CGRect r = CGRectMake(rec.ringX - diameter / 2.0, rec.ringY - diameter / 2.0, diameter, diameter);
+    CGContextSaveGState(cg);
+    CGContextSetBlendMode(cg, kCGBlendModeNormal);
+    CGContextSetRGBStrokeColor(cg, 0.0, 0.0, 0.0, 0.22);
+    CGContextSetLineWidth(cg, 3.0);
+    CGContextStrokeEllipseInRect(cg, r);
+    CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 0.28);
+    CGContextFillEllipseInRect(cg, r);
+    CGContextSetRGBStrokeColor(cg, 0.6, 0.6, 0.6, 1.0);
+    CGContextSetLineWidth(cg, 2.0);
+    CGContextStrokeEllipseInRect(cg, r);
+    CGContextRestoreGState(cg);
+}
+
 - (void)drawRect:(NSRect)dirtyRect
 {
-    NSGraphicsContext *graphicsContext = [NSGraphicsContext currentContext];
-    CGContextRef cg = graphicsContext ? [graphicsContext CGContext] : NULL;
-    if (cg) {
-        CGContextClearRect(cg, dirtyRect);
-        CGContextSetAllowsAntialiasing(cg, true);
-        CGContextSetShouldAntialias(cg, true);
-    }
-    if (!self.inkVisible) return;
+    CGContextRef cg = [NSGraphicsContext currentContext].CGContext;
+    if (!cg) return;
+    CGContextClearRect(cg, dirtyRect);
+    CGContextSetAllowsAntialiasing(cg, true);
+    CGContextSetShouldAntialias(cg, true);
     for (EN10AnnoStroke *stroke in self.strokes) {
-        EN10AnnoDrawStroke(stroke);
+        EN10AnnoDrawStroke(cg, stroke);
     }
-    if (self.currentStroke) {
-        EN10AnnoDrawStroke(self.currentStroke);
+    for (NSString *key in self.pointerOrder) {
+        EN10AnnoPointerRec *rec = self.pointerRecs[key];
+        if (rec) EN10AnnoDrawStroke(cg, rec.stroke);
     }
-}
-
-/* ---- 输入 ---- */
-
-- (CGFloat)widthForEvent:(NSEvent *)event baseWidth:(CGFloat)baseWidth
-{
-    CGFloat pressure = MAX(event.pressure, 0.15);
-    return MAX(1.2, baseWidth * self.brushScale * (0.62 + pressure * 0.28));
-}
-
-static CGFloat EN10AnnoDistanceToSegment(NSPoint p, NSPoint a, NSPoint b)
-{
-    CGFloat vx = b.x - a.x, vy = b.y - a.y;
-    CGFloat wx = p.x - a.x, wy = p.y - a.y;
-    CGFloat len2 = vx * vx + vy * vy;
-    CGFloat t = len2 > 0.0 ? MAX(0.0, MIN(1.0, (wx * vx + wy * vy) / len2)) : 0.0;
-    CGFloat cx = a.x + t * vx, cy = a.y + t * vy;
-    return hypot(p.x - cx, p.y - cy);
-}
-
-- (void)eraseAtPoint:(NSPoint)point
-{
-    CGFloat radius = 18.0;
-    NSIndexSet *toRemove = [self.strokes indexesOfObjectsPassingTest:^BOOL(EN10AnnoStroke *stroke, NSUInteger idx, BOOL *stop) {
-        NSArray<NSValue *> *pts = stroke.points;
-        if (pts.count == 1) {
-            NSPoint sample = pts[0].pointValue;
-            return hypot(sample.x - point.x, sample.y - point.y) <= radius;
+    /* 手势橡皮 / 触控橡皮的圆环光标，与黑板 #eraser-cursor 同款 */
+    for (NSString *key in self.pointerOrder) {
+        EN10AnnoPointerRec *rec = self.pointerRecs[key];
+        if (!rec) continue;
+        if (rec.gesture || (rec.kind == EN10AnnoPointerTouch && rec.stroke.isEraser)) {
+            [self drawEraserRingForRec:rec cg:cg];
         }
-        for (NSUInteger i = 0; i + 1 < pts.count; i++) {
-            if (EN10AnnoDistanceToSegment(point, pts[i].pointValue, pts[i + 1].pointValue) <= radius) return YES;
-        }
-        return NO;
-    }];
-    if (toRemove.count > 0) {
-        [self.strokes removeObjectsAtIndexes:toRemove];
-        [self notifyStrokesChanged];
     }
 }
+
+/* ---- 输入：与黑板 onDown / onMove / onUp 的压力、平滑、补点逻辑一致 ---- */
+
+- (BOOL)tabletPressureForEvent:(NSEvent *)event outValue:(CGFloat *)outValue
+{
+    if (event.subtype == NSEventSubtypeTabletPoint) {
+        float pr = event.pressure;
+        if (pr > 0.0f && pr <= 1.0f) {
+            if (outValue) *outValue = (CGFloat)pr;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)beginPointerWithID:(NSString *)key point:(NSPoint)point kind:(EN10AnnoPointerKind)kind
+              contactSize:(CGFloat)contactSize timestampMs:(CGFloat)now
+                 pressure:(CGFloat)nativePressure hasNativePressure:(BOOL)hasNativePressure
+{
+    if (!self.capturing || key.length == 0 || self.pointerRecs[key]) return;
+    EN10ScreenAnnotationController *ctl = self.controller;
+    if (!ctl) return;
+
+    BOOL eraserTool = ctl.eraserSelected;
+    BOOL gesture = NO;
+    if (!eraserTool) {
+        /* 已经有一根手指在写时，第二根落下不判手掌——否则多指书写会被当成橡皮（与黑板一致） */
+        BOOL multi = self.pointerRecs.count > 0;
+        if (!multi && ctl.selectedTool == EN10AnnoToolPen &&
+            [ctl shouldGestureEraseWithContactSize:contactSize kind:kind]) {
+            gesture = YES;
+        }
+        if (!gesture && ctl.selectedTool == EN10AnnoToolPen) {
+            [ctl noteContactSize:contactSize];
+        }
+    }
+
+    BOOL isEraser = eraserTool || gesture;
+    CGFloat eraseW = gesture ? [ctl gestureEraseWidthWithContactSize:contactSize] : ctl.eraserSize;
+    EN10AnnoStroke *stroke = [[EN10AnnoStroke alloc] init];
+    stroke.isEraser = isEraser;
+    stroke.thickness = isEraser ? eraseW : ctl.penWidth;
+    stroke.color = isEraser ? [NSColor blackColor] : ctl.currentPenColor;
+
+    CGFloat p0 = 0.5;
+    if (!isEraser && kind == EN10AnnoPointerPen && hasNativePressure && nativePressure > 0) {
+        p0 = EN10AnnoClampPressure(nativePressure);
+    }
+    [stroke addPoint:EN10AnnoMakePt(point.x, point.y, p0)];
+
+    EN10AnnoPointerRec *rec = [[EN10AnnoPointerRec alloc] init];
+    rec.key = key;
+    rec.kind = kind;
+    rec.stroke = stroke;
+    rec.smoothX = rec.lastX = rec.ringX = point.x;
+    rec.smoothY = rec.lastY = rec.ringY = point.y;
+    rec.lastT = now;
+    rec.lastV = 0.72;
+    rec.gesture = gesture;
+    rec.eraseW = eraseW;
+
+    self.pointerRecs[key] = rec;
+    [self.pointerOrder addObject:key];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)movePointerWithID:(NSString *)key point:(NSPoint)point timestampMs:(CGFloat)now
+                 pressure:(CGFloat)nativePressure hasNativePressure:(BOOL)hasNativePressure
+{
+    EN10AnnoPointerRec *rec = self.pointerRecs[key];
+    if (!rec) return;
+    EN10AnnoStroke *el = rec.stroke;
+    BOOL isEraser = el.isEraser;
+
+    CGFloat rawDx = point.x - rec.smoothX;
+    CGFloat rawDy = point.y - rec.smoothY;
+    CGFloat rawDist = sqrt(rawDx * rawDx + rawDy * rawDy);
+    CGFloat k = isEraser ? 0.92 : MIN(0.94, 0.62 + rawDist * 0.055);
+    rec.smoothX += rawDx * k;
+    rec.smoothY += rawDy * k;
+    if (!isEraser && rawDist > 80) {
+        rec.smoothX = point.x;
+        rec.smoothY = point.y;
+    }
+    CGFloat sx = rec.smoothX, sy = rec.smoothY;
+
+    CGFloat dx = sx - rec.lastX;
+    CGFloat dy = sy - rec.lastY;
+    CGFloat dist2 = dx * dx + dy * dy;
+    if (dist2 < 0.16) return;
+
+    if (dist2 > 900 && !isEraser) {
+        NSInteger steps = MIN(6, (NSInteger)floor(sqrt(dist2) / 24.0));
+        CGFloat prevP = [el pointCount] > 0 ? [el lastPoint].pressure : 0.6;
+        for (NSInteger s1 = 1; s1 < steps; s1++) {
+            CGFloat tt = (CGFloat)s1 / (CGFloat)steps;
+            [el addPoint:EN10AnnoMakePt(rec.lastX + dx * tt, rec.lastY + dy * tt, prevP)];
+        }
+    }
+
+    CGFloat dt = MAX(now - rec.lastT, 1.0);
+    CGFloat speed = sqrt(dist2) / dt;
+    rec.lastV = rec.lastV * 0.72 + speed * 0.28;
+
+    CGFloat pressure;
+    if (!isEraser && rec.kind == EN10AnnoPointerPen && hasNativePressure &&
+        nativePressure > 0 && nativePressure != 0.5 && nativePressure < 1.0) {
+        pressure = nativePressure;
+    } else {
+        pressure = MAX(0.42, MIN(0.94, 0.94 - rec.lastV * 0.46));
+    }
+    if (!isEraser && [el pointCount] > 0) {
+        pressure = [el lastPoint].pressure * 0.72 + pressure * 0.28;
+    }
+    [el addPoint:EN10AnnoMakePt(sx, sy, pressure)];
+
+    rec.lastX = sx;
+    rec.lastY = sy;
+    rec.lastT = now;
+    rec.ringX = sx;
+    rec.ringY = sy;
+    [self setNeedsDisplay:YES];
+}
+
+- (BOOL)finishPointerKey:(NSString *)key endPoint:(NSPoint)point hasEndPoint:(BOOL)hasEndPoint
+{
+    EN10AnnoPointerRec *rec = self.pointerRecs[key];
+    if (!rec) return NO;
+    EN10AnnoStroke *el = rec.stroke;
+    if (hasEndPoint) {
+        EN10AnnoPt last = [el lastPoint];
+        CGFloat dx = point.x - last.x, dy = point.y - last.y;
+        if (dx * dx + dy * dy > 1.0) {
+            [el addPoint:EN10AnnoMakePt(point.x, point.y, last.pressure)];
+        }
+    }
+    [self.strokes addObject:el];
+    [self.pointerRecs removeObjectForKey:key];
+    [self.pointerOrder removeObject:key];
+    NSMutableArray<NSString *> *drop = [NSMutableArray array];
+    for (NSString *tk in self.touchKeyToRecKey) {
+        if ([self.touchKeyToRecKey[tk] isEqualToString:key]) [drop addObject:tk];
+    }
+    [self.touchKeyToRecKey removeObjectsForKeys:drop];
+    return YES;
+}
+
+- (void)endPointerWithID:(NSString *)key point:(NSPoint)point timestampMs:(CGFloat)now
+{
+    (void)now;
+    BOOL committed = [self finishPointerKey:key endPoint:point hasEndPoint:YES];
+    if (committed) {
+        [self pushHistorySnapshot];
+        [self.controller canvasInkDidChange];
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)finishAllActiveStrokes
+{
+    if (self.pointerRecs.count == 0) return;
+    NSArray<NSString *> *keys = [self.pointerOrder copy];
+    BOOL committed = NO;
+    for (NSString *key in keys) {
+        if ([self finishPointerKey:key endPoint:NSZeroPoint hasEndPoint:NO]) committed = YES;
+    }
+    [self.pointerRecs removeAllObjects];
+    [self.pointerOrder removeAllObjects];
+    [self.touchKeyToRecKey removeAllObjects];
+    if (committed) {
+        [self pushHistorySnapshot];
+        [self.controller canvasInkDidChange];
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)finishAllTouchStrokes
+{
+    if (self.pointerRecs.count == 0) return;
+    NSMutableArray<NSString *> *touchKeys = [NSMutableArray array];
+    for (NSString *key in self.pointerOrder) {
+        EN10AnnoPointerRec *rec = self.pointerRecs[key];
+        if (rec && rec.kind == EN10AnnoPointerTouch) [touchKeys addObject:key];
+    }
+    BOOL committed = NO;
+    for (NSString *key in touchKeys) {
+        if ([self finishPointerKey:key endPoint:NSZeroPoint hasEndPoint:NO]) committed = YES;
+    }
+    if (committed) {
+        [self pushHistorySnapshot];
+        [self.controller canvasInkDidChange];
+    }
+    [self setNeedsDisplay:YES];
+}
+
+/* ---- 鼠标 / 数位板：保持原有 mouse 事件路径 ---- */
 
 - (void)mouseDown:(NSEvent *)event
 {
     if (!self.capturing) return;
+    /* 触控被 AppKit 模拟成的鼠标事件交给手势识别器统一处理，避免同一次触摸画两笔 */
+    if (event.subtype == NSEventSubtypeTouch) return;
+    [self.window makeFirstResponder:self];
+    [self.controller closeTransientPanel];
+
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    if (self.usingEraser) {
-        [self eraseAtPoint:point];
-    } else {
-        EN10AnnoPen *pen = [self currentPen];
-        if (!pen) return;
-        EN10AnnoStroke *stroke = [[EN10AnnoStroke alloc] init];
-        stroke.pen = [pen copyWithWidth:[self widthForEvent:event baseWidth:pen.width]];
-        [stroke.points addObject:[NSValue valueWithPoint:point]];
-        self.currentStroke = stroke;
-    }
-    [self setNeedsDisplay:YES];
+    BOOL tablet = (event.subtype == NSEventSubtypeTabletPoint);
+    CGFloat nativePressure = 0.5;
+    BOOL hasNative = [self tabletPressureForEvent:event outValue:&nativePressure];
+    EN10AnnoPointerKind kind = tablet ? EN10AnnoPointerPen : EN10AnnoPointerMouse;
+    [self beginPointerWithID:@"mouse" point:point kind:kind contactSize:0.0
+                  timestampMs:event.timestamp * 1000.0 pressure:nativePressure hasNativePressure:hasNative];
 }
 
 - (void)mouseDragged:(NSEvent *)event
 {
-    if (!self.capturing) return;
+    if (!self.capturing || event.subtype == NSEventSubtypeTouch) return;
+    if (!self.pointerRecs[@"mouse"]) return;
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    if (self.usingEraser) {
-        [self eraseAtPoint:point];
-    } else if (self.currentStroke) {
-        NSValue *last = self.currentStroke.points.lastObject;
-        if (!last || hypot(point.x - last.pointValue.x, point.y - last.pointValue.y) > 0.4) {
-            [self.currentStroke.points addObject:[NSValue valueWithPoint:point]];
-        }
-    }
-    [self setNeedsDisplay:YES];
+    CGFloat nativePressure = 0.5;
+    BOOL hasNative = [self tabletPressureForEvent:event outValue:&nativePressure];
+    [self movePointerWithID:@"mouse" point:point timestampMs:event.timestamp * 1000.0
+                   pressure:nativePressure hasNativePressure:hasNative];
 }
 
 - (void)mouseUp:(NSEvent *)event
 {
-    if (!self.capturing) return;
-    if (self.currentStroke) {
-        if (self.currentStroke.points.count > 0) {
-            [self.strokes addObject:self.currentStroke];
+    if (event.subtype == NSEventSubtypeTouch) return;
+    if (!self.pointerRecs[@"mouse"]) return;
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    [self endPointerWithID:@"mouse" point:point timestampMs:event.timestamp * 1000.0];
+}
+
+/* ---- 直接触控（触控屏 / Sidecar）：多指并行 + 手掌聚簇手势橡皮 ---- */
+
+- (NSPoint)pointForTouch:(NSTouch *)touch
+{
+    NSPoint norm = touch.normalizedPosition;
+    NSRect b = self.bounds;
+    return NSMakePoint(NSMinX(b) + norm.x * NSWidth(b), NSMinY(b) + norm.y * NSHeight(b));
+}
+
+- (NSPoint)centroidForPalmRec:(EN10AnnoPointerRec *)rec
+{
+    CGFloat sx = 0.0, sy = 0.0;
+    NSInteger n = 0;
+    for (NSString *key in rec.memberKeys) {
+        NSValue *v = rec.memberPoints[key];
+        if (!v) continue;
+        NSPoint p = v.pointValue;
+        sx += p.x;
+        sy += p.y;
+        n++;
+    }
+    if (n == 0) return NSMakePoint(rec.ringX, rec.ringY);
+    return NSMakePoint(sx / (CGFloat)n, sy / (CGFloat)n);
+}
+
+- (void)dropPointerRec:(NSString *)key
+{
+    [self.pointerRecs removeObjectForKey:key];
+    [self.pointerOrder removeObject:key];
+}
+
+- (void)handleDirectTouchesBegan:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now
+{
+    if (!self.capturing || touches.count == 0) return;
+
+    NSMutableArray<NSString *> *newKeys = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSValue *> *points = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSValue *> *normPoints = [NSMutableDictionary dictionary];
+    for (NSTouch *touch in touches) {
+        NSString *key = EN10AnnoTouchKey(touch);
+        if (key.length == 0 || self.touchKeyToRecKey[key] || self.pointerRecs[key]) continue;
+        [newKeys addObject:key];
+        points[key] = [NSValue valueWithPoint:[self pointForTouch:touch]];
+        normPoints[key] = [NSValue valueWithPoint:touch.normalizedPosition];
+    }
+    if (newKeys.count == 0) return;
+
+    /* macOS 不公开 NSTouch 接触面积：把「同一时刻 3 个以上紧邻落点」视为手掌，
+       按聚簇规模与扩散度折算等效接触面积，再走与黑板完全相同的阈值公式。 */
+    BOOL noActivePointer = (self.pointerRecs.count == 0);
+    if (noActivePointer && newKeys.count >= 3) {
+        CGFloat minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
+        for (NSString *key in newKeys) {
+            NSPoint np = [normPoints[key] pointValue];
+            minX = MIN(minX, np.x); maxX = MAX(maxX, np.x);
+            minY = MIN(minY, np.y); maxY = MAX(maxY, np.y);
         }
-        self.currentStroke = nil;
-        [self notifyStrokesChanged];
+        CGFloat spread = sqrt((maxX - minX) * (maxX - minX) + (maxY - minY) * (maxY - minY));
+        CGFloat cs = MIN(110.0, 70.0 + 10.0 * (CGFloat)(newKeys.count - 3) + 40.0 * spread);
+        if (spread <= 0.38 &&
+            [self.controller shouldGestureEraseWithContactSize:cs kind:EN10AnnoPointerTouch]) {
+            CGFloat cx = 0.0, cy = 0.0;
+            for (NSString *key in newKeys) {
+                NSPoint p = [points[key] pointValue];
+                cx += p.x;
+                cy += p.y;
+            }
+            cx /= (CGFloat)newKeys.count;
+            cy /= (CGFloat)newKeys.count;
+            NSString *recKey = [NSString stringWithFormat:@"palm-%ld", (long)++self.palmCounter];
+            [self beginPointerWithID:recKey point:NSMakePoint(cx, cy) kind:EN10AnnoPointerTouch
+                          contactSize:cs timestampMs:now pressure:0.5 hasNativePressure:NO];
+            EN10AnnoPointerRec *rec = self.pointerRecs[recKey];
+            if (rec && rec.gesture) {
+                rec.palm = YES;
+                rec.memberKeys = [NSMutableSet setWithArray:newKeys];
+                rec.memberPoints = [points mutableCopy];
+                for (NSString *key in newKeys) self.touchKeyToRecKey[key] = recKey;
+                return;
+            }
+            /* 未进入手势橡皮（例如灵敏度被调低）则退回逐指绘制 */
+            [self dropPointerRec:recKey];
+        }
+    }
+
+    for (NSString *key in newKeys) {
+        NSPoint p = [points[key] pointValue];
+        [self beginPointerWithID:key point:p kind:EN10AnnoPointerTouch
+                      contactSize:18.0 timestampMs:now pressure:0.5 hasNativePressure:NO];
+        if (self.pointerRecs[key]) self.touchKeyToRecKey[key] = key;
+    }
+}
+
+- (void)handleDirectTouchesMoved:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now
+{
+    for (NSTouch *touch in touches) {
+        NSString *key = EN10AnnoTouchKey(touch);
+        NSString *recKey = self.touchKeyToRecKey[key];
+        if (recKey.length == 0) continue;
+        EN10AnnoPointerRec *rec = self.pointerRecs[recKey];
+        if (!rec) continue;
+        NSPoint p = [self pointForTouch:touch];
+        if (rec.palm) {
+            rec.memberPoints[key] = [NSValue valueWithPoint:p];
+            NSPoint c = [self centroidForPalmRec:rec];
+            [self movePointerWithID:recKey point:c timestampMs:now pressure:0.5 hasNativePressure:NO];
+        } else {
+            [self movePointerWithID:recKey point:p timestampMs:now pressure:0.5 hasNativePressure:NO];
+        }
+    }
+}
+
+- (void)handleDirectTouchesEnded:(NSSet<NSTouch *> *)touches timestampMs:(CGFloat)now cancelled:(BOOL)cancelled
+{
+    (void)cancelled; /* 黑板 touchcancel 也走 flushTouches 正常收笔 */
+    BOOL committed = NO;
+    for (NSTouch *touch in touches) {
+        NSString *key = EN10AnnoTouchKey(touch);
+        NSString *recKey = self.touchKeyToRecKey[key];
+        if (recKey.length == 0) continue;
+        EN10AnnoPointerRec *rec = self.pointerRecs[recKey];
+        if (!rec) {
+            [self.touchKeyToRecKey removeObjectForKey:key];
+            continue;
+        }
+        NSPoint p = [self pointForTouch:touch];
+        if (rec.palm) {
+            if (rec.memberKeys.count == 0) {
+                [self.touchKeyToRecKey removeObjectForKey:key];
+                continue;
+            }
+            rec.memberPoints[key] = [NSValue valueWithPoint:p];
+            NSPoint allCenter = [self centroidForPalmRec:rec];
+            [rec.memberKeys removeObject:key];
+            [self.touchKeyToRecKey removeObjectForKey:key];
+            if (rec.memberKeys.count == 0) {
+                if ([self finishPointerKey:recKey endPoint:allCenter hasEndPoint:YES]) committed = YES;
+            } else {
+                [rec.memberPoints removeObjectForKey:key];
+                NSPoint remainCenter = [self centroidForPalmRec:rec];
+                [self movePointerWithID:recKey point:remainCenter timestampMs:now pressure:0.5 hasNativePressure:NO];
+            }
+        } else {
+            if ([self finishPointerKey:recKey endPoint:p hasEndPoint:YES]) committed = YES;
+            [self.touchKeyToRecKey removeObjectForKey:key];
+        }
+    }
+    if (committed) {
+        [self pushHistorySnapshot];
+        [self.controller canvasInkDidChange];
     }
     [self setNeedsDisplay:YES];
 }
 
-- (void)scrollWheel:(NSEvent *)event
-{
-    if (!self.capturing || self.currentStroke != nil || !self.window) {
-        [super scrollWheel:event];
-        return;
-    }
-    CGEventRef cg = [event CGEvent];
-    if (!cg) return;
-    if (CGEventGetIntegerValueField(cg, kCGEventSourceUserData) == kAnnoForwardedScrollMarker) return;
-    CGEventRef copy = CGEventCreateCopy(cg);
-    if (!copy) return;
-    CGEventSetIntegerValueField(copy, kCGEventSourceUserData, kAnnoForwardedScrollMarker);
+#pragma mark - NSGestureRecognizerDelegate
 
-    __weak typeof(self) weakSelf = self;
-    self.window.ignoresMouseEvents = YES;
-    CGEventPost(kCGHIDEventTap, copy);
-    CFRelease(copy);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        EN10AnnoCanvasView *strongSelf = weakSelf;
-        if (strongSelf.window) {
-            strongSelf.window.ignoresMouseEvents = !strongSelf.capturing;
-        }
-    });
+- (BOOL)gestureRecognizerShouldBegin:(NSGestureRecognizer *)gestureRecognizer
+{
+    return self.capturing;
+}
+
+- (BOOL)gestureRecognizer:(NSGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(NSTouch *)touch
+{
+    return self.capturing;
 }
 
 - (void)keyDown:(NSEvent *)event
 {
-    if (event.keyCode == 53) { /* Esc：停止批注 */
-        [self.controller stopFromToolbar];
+    if (event.keyCode == 53) { /* Esc：停止批注并保留批注（停留在屏幕） */
+        [self.controller toolbarStopKeep];
         return;
     }
     if (event.modifierFlags & NSEventModifierFlagCommand) {
         NSString *lower = event.charactersIgnoringModifiers.lowercaseString;
         if ([lower isEqualToString:@"z"]) {
-            [self.controller undoFromToolbar];
-            return;
-        }
-    }
-    NSString *chars = event.charactersIgnoringModifiers;
-    if ([chars isEqualToString:@"["]) {
-        [self.controller widthDownFromToolbar];
-        return;
-    }
-    if ([chars isEqualToString:@"]"]) {
-        [self.controller widthUpFromToolbar];
-        return;
-    }
-    if ([chars isEqualToString:@"e"] || [chars isEqualToString:@"E"]) {
-        [self.controller selectEraserFromToolbar];
-        return;
-    }
-    if (chars.length == 1) {
-        NSInteger number = [chars integerValue];
-        if (number >= 1 && number <= (NSInteger)self.controller.palette.count) {
-            [self.controller selectPenFromToolbar:number - 1];
+            [self.controller toolbarUndo];
             return;
         }
     }
@@ -529,44 +1205,368 @@ static CGFloat EN10AnnoDistanceToSegment(NSPoint p, NSPoint a, NSPoint b)
 
 @end
 
-/* ========== 悬浮工具栏 ========== */
+/* ========== 直接触控识别器：仅接收 direct touch（鼠标/数位板仍走 mouse 事件） ========== */
+
+@implementation EN10AnnoTouchGestureRecognizer
+
+- (instancetype)initWithCanvas:(EN10AnnoCanvasView *)canvas
+{
+    self = [super initWithTarget:nil action:nil];
+    if (self) {
+        _canvas = canvas;
+        _activeKeys = [NSMutableSet set];
+        _lastPoints = [NSMutableDictionary dictionary];
+        self.allowedTouchTypes = NSTouchTypeMaskDirect;
+        self.delaysPrimaryMouseButtonEvents = NO;
+        self.delaysSecondaryMouseButtonEvents = NO;
+        self.delaysOtherMouseButtonEvents = NO;
+        self.enabled = NO;
+    }
+    return self;
+}
+
+- (void)reset
+{
+    [super reset];
+    [self.activeKeys removeAllObjects];
+    [self.lastPoints removeAllObjects];
+}
+
+- (void)abortTracking
+{
+    [self.activeKeys removeAllObjects];
+    [self.lastPoints removeAllObjects];
+    if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) {
+        self.state = NSGestureRecognizerStateCancelled;
+    }
+}
+
+- (NSSet<NSTouch *> *)touchesInEvent:(NSEvent *)event phase:(NSTouchPhase)phase
+{
+    NSSet<NSTouch *> *set = [event touchesMatchingPhase:phase inView:self.view];
+    if (set.count > 0) return set;
+    NSMutableSet<NSTouch *> *out = [NSMutableSet set];
+    for (NSTouch *t in [event touchesForView:self.view]) {
+        if ((t.phase & phase) != 0) [out addObject:t];
+    }
+    return out;
+}
+
+- (void)updateCachedPoints:(NSSet<NSTouch *> *)touches
+{
+    for (NSTouch *t in touches) {
+        NSString *key = EN10AnnoTouchKey(t);
+        if (key.length) self.lastPoints[key] = [NSValue valueWithPoint:[self.canvas pointForTouch:t]];
+    }
+}
+
+- (NSPoint)locationInView:(nullable NSView *)view
+{
+    if (self.activeKeys.count == 0 || !self.canvas) return NSZeroPoint;
+    CGFloat sx = 0.0, sy = 0.0;
+    NSInteger n = 0;
+    for (NSString *key in self.activeKeys) {
+        NSValue *v = self.lastPoints[key];
+        if (!v) continue;
+        NSPoint p = v.pointValue;
+        sx += p.x;
+        sy += p.y;
+        n++;
+    }
+    if (n == 0) return NSZeroPoint;
+    NSPoint p = NSMakePoint(sx / (CGFloat)n, sy / (CGFloat)n);
+    if (view && self.view && view != self.view) return [self.view convertPoint:p toView:view];
+    return p;
+}
+
+- (void)touchesBeganWithEvent:(NSEvent *)event
+{
+    [super touchesBeganWithEvent:event];
+    if (!self.canvas || !self.canvas.capturing) return;
+    NSSet<NSTouch *> *began = [self touchesInEvent:event phase:NSTouchPhaseBegan];
+    if (began.count == 0) return;
+    for (NSTouch *t in began) {
+        NSString *key = EN10AnnoTouchKey(t);
+        if (key.length) [self.activeKeys addObject:key];
+    }
+    [self updateCachedPoints:began];
+    [self.canvas handleDirectTouchesBegan:began timestampMs:event.timestamp * 1000.0];
+    if (self.state == NSGestureRecognizerStatePossible) {
+        self.state = NSGestureRecognizerStateBegan;
+    } else if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) {
+        self.state = NSGestureRecognizerStateChanged;
+    }
+}
+
+- (void)touchesMovedWithEvent:(NSEvent *)event
+{
+    [super touchesMovedWithEvent:event];
+    if (!self.canvas || !self.canvas.capturing) return;
+    NSSet<NSTouch *> *moved = [self touchesInEvent:event phase:NSTouchPhaseMoved];
+    if (moved.count == 0) return;
+    [self updateCachedPoints:moved];
+    [self.canvas handleDirectTouchesMoved:moved timestampMs:event.timestamp * 1000.0];
+    if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) {
+        self.state = NSGestureRecognizerStateChanged;
+    }
+}
+
+- (void)touchesEndedWithEvent:(NSEvent *)event
+{
+    [super touchesEndedWithEvent:event];
+    NSSet<NSTouch *> *ended = [self touchesInEvent:event phase:NSTouchPhaseEnded];
+    [self updateCachedPoints:ended];
+    if (self.canvas) {
+        [self.canvas handleDirectTouchesEnded:ended timestampMs:event.timestamp * 1000.0 cancelled:NO];
+        if (ended.count == 0) [self.canvas finishAllTouchStrokes];
+    }
+    for (NSTouch *t in ended) {
+        NSString *key = EN10AnnoTouchKey(t);
+        [self.activeKeys removeObject:key];
+        [self.lastPoints removeObjectForKey:key];
+    }
+    if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) {
+        if (ended.count == 0) [self.activeKeys removeAllObjects];
+        self.state = (self.activeKeys.count == 0) ? NSGestureRecognizerStateEnded : NSGestureRecognizerStateChanged;
+    }
+}
+
+- (void)touchesCancelledWithEvent:(NSEvent *)event
+{
+    [super touchesCancelledWithEvent:event];
+    NSSet<NSTouch *> *cancelled = [self touchesInEvent:event phase:NSTouchPhaseCancelled];
+    if (cancelled.count == 0) cancelled = [event touchesForView:self.view];
+    if (self.canvas) {
+        if (cancelled.count > 0) {
+            [self.canvas handleDirectTouchesEnded:cancelled timestampMs:event.timestamp * 1000.0 cancelled:YES];
+        } else {
+            [self.canvas finishAllTouchStrokes];
+        }
+    }
+    [self.activeKeys removeAllObjects];
+    [self.lastPoints removeAllObjects];
+    if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) {
+        self.state = NSGestureRecognizerStateCancelled;
+    }
+}
+
+@end
+
+/* ========== 底栏：与黑板底栏同款胶囊 + Font Awesome 图标 + 绿色指示块 ========== */
 
 typedef NS_ENUM(NSInteger, EN10AnnoTBItemKind) {
-    EN10AnnoTBItemStatus,
-    EN10AnnoTBItemPen,
-    EN10AnnoTBItemWidthDown,
-    EN10AnnoTBItemWidthUp,
+    EN10AnnoTBItemPen = 0,
     EN10AnnoTBItemEraser,
     EN10AnnoTBItemUndo,
     EN10AnnoTBItemClear,
-    EN10AnnoTBItemInk,
-    EN10AnnoTBItemPassThrough,
-    EN10AnnoTBItemStop,
+    EN10AnnoTBItemDivider,
+    EN10AnnoTBItemStopKeep,
+    EN10AnnoTBItemStopClear,
+    EN10AnnoTBItemReturn
 };
 
 @interface EN10AnnoTBItem : NSObject
 @property (nonatomic, assign) EN10AnnoTBItemKind kind;
-@property (nonatomic, assign) NSInteger penIndex;
+@property (nonatomic, assign) uint32_t icon;
 @property (nonatomic, copy) NSString *label;
+@property (nonatomic, copy) NSString *tooltip;
 @property (nonatomic, assign) NSRect rect;
+@property (nonatomic, assign) BOOL enabled;
+@property (nonatomic, assign) BOOL isTool;
 @end
-
 @implementation EN10AnnoTBItem
 @end
 
-@interface EN10AnnoToolbarPanel : NSPanel
-@end
-
-@implementation EN10AnnoToolbarPanel
-/* 工具栏只负责点按：永远不抢覆盖层的 key 状态，Esc 才能继续送给画布 */
-- (BOOL)canBecomeKeyWindow { return NO; }
-- (BOOL)canBecomeMainWindow { return NO; }
-@end
-
-static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
+static CGFloat EN10AnnoToolbarWidth(void)
 {
-    /* 与 rebuildItems 的间距严格对应：固定项 660 + 每支笔 30 */
-    return 660.0 + 30.0 * MAX(0, penCount);
+    return kAnnoToolbarPadding * 2.0 + kAnnoToolItemW * 7.0 + kAnnoDividerMargin * 2.0 + 1.0;
+}
+
+/* ---- iPad 式「液态玻璃」底栏：多层高光 / 折射 / 内缘描边 + 玻璃指示块 ---- */
+
+static void EN10AnnoDrawLiquidGlassCapsule(CGContextRef cg, NSRect bounds, CGFloat radius)
+{
+    CGRect r = NSRectToCGRect(NSInsetRect(bounds, 0.5, 0.5));
+    CGFloat rr = MAX(2.0, radius - 0.5);
+    CGPathRef capsule = CGPathCreateWithRoundedRect(r, rr, rr, NULL);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGFloat twoLocs[2] = {0.0, 1.0};
+
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, capsule);
+    CGContextClip(cg);
+
+    /* 1) 玻璃体：上亮下暗再回亮，模拟光穿过厚玻璃 */
+    NSArray *bodyColors = @[
+        (id)EN10AnnoWhite(0.24).CGColor,
+        (id)EN10AnnoWhite(0.075).CGColor,
+        (id)EN10AnnoWhite(0.04).CGColor,
+        (id)EN10AnnoWhite(0.14).CGColor
+    ];
+    CGFloat bodyLocs[4] = {0.0, 0.34, 0.66, 1.0};
+    CGGradientRef bodyGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bodyColors, bodyLocs);
+    CGContextDrawLinearGradient(cg, bodyGrad,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
+    CGGradientRelease(bodyGrad);
+
+    /* 2) 左上镜面高光 */
+    NSArray *specColors = @[(id)EN10AnnoWhite(0.48).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
+    CGGradientRef specGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)specColors, twoLocs);
+    CGContextSaveGState(cg);
+    CGContextTranslateCTM(cg, CGRectGetMinX(r) + CGRectGetWidth(r) * 0.24, CGRectGetMaxY(r) + 4.0);
+    CGContextScaleCTM(cg, 1.0, 0.46);
+    CGContextDrawRadialGradient(cg, specGrad, CGPointZero, 0.0, CGPointZero,
+                                CGRectGetWidth(r) * 0.46, 0);
+    CGContextRestoreGState(cg);
+    CGGradientRelease(specGrad);
+
+    /* 3) 右下冷色折射 */
+    NSColor *cyan = [NSColor colorWithSRGBRed:0.62 green:0.90 blue:1.0 alpha:0.18];
+    NSArray *coolColors = @[(id)cyan.CGColor, (id)EN10AnnoWhite(0.0).CGColor];
+    CGGradientRef coolGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)coolColors, twoLocs);
+    CGContextSaveGState(cg);
+    CGContextTranslateCTM(cg, CGRectGetMaxX(r) - CGRectGetWidth(r) * 0.12, CGRectGetMinY(r) - 6.0);
+    CGContextScaleCTM(cg, 1.0, 0.60);
+    CGContextDrawRadialGradient(cg, coolGrad, CGPointZero, 0.0, CGPointZero,
+                                CGRectGetWidth(r) * 0.42, 0);
+    CGContextRestoreGState(cg);
+    CGGradientRelease(coolGrad);
+
+    /* 4) 顶部窄条高光 + 底部内反射 */
+    NSArray *sheenColors = @[(id)EN10AnnoWhite(0.48).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
+    CGGradientRef sheen = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)sheenColors, twoLocs);
+    CGContextSaveGState(cg);
+    CGContextSetBlendMode(cg, kCGBlendModeScreen);
+    CGContextDrawLinearGradient(cg, sheen,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r) - 14.0), 0);
+    CGContextRestoreGState(cg);
+    CGGradientRelease(sheen);
+
+    NSArray *bottomColors = @[(id)EN10AnnoWhite(0.0).CGColor, (id)EN10AnnoWhite(0.20).CGColor];
+    CGFloat bottomLocs[2] = {0.0, 1.0};
+    CGGradientRef bottom = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bottomColors, bottomLocs);
+    CGContextDrawLinearGradient(cg, bottom,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r) + 13.0),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
+    CGGradientRelease(bottom);
+
+    CGContextRestoreGState(cg);
+
+    /* 5) 外缘 1.4px 渐变描边：顶部最亮，腰线收暗，底缘再提一点 */
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, capsule);
+    CGContextSetLineWidth(cg, 1.4);
+    CGContextReplacePathWithStrokedPath(cg);
+    CGContextClip(cg);
+    NSArray *rimColors = @[
+        (id)EN10AnnoWhite(0.80).CGColor,
+        (id)EN10AnnoWhite(0.22).CGColor,
+        (id)EN10AnnoWhite(0.15).CGColor,
+        (id)EN10AnnoWhite(0.42).CGColor
+    ];
+    CGFloat rimLocs[4] = {0.0, 0.30, 0.70, 1.0};
+    CGGradientRef rim = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)rimColors, rimLocs);
+    CGContextDrawLinearGradient(cg, rim,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
+    CGGradientRelease(rim);
+    CGContextRestoreGState(cg);
+
+    /* 6) 内缩 2px 细高光 */
+    CGContextSaveGState(cg);
+    CGRect ir = CGRectInset(r, 2.0, 2.0);
+    CGPathRef inner = CGPathCreateWithRoundedRect(ir, MAX(2.0, rr - 2.0), MAX(2.0, rr - 2.0), NULL);
+    CGContextAddPath(cg, inner);
+    CGContextSetLineWidth(cg, 1.0);
+    CGContextReplacePathWithStrokedPath(cg);
+    CGContextClip(cg);
+    NSArray *innerColors = @[(id)EN10AnnoWhite(0.30).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
+    CGGradientRef innerGrad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)innerColors, twoLocs);
+    CGContextDrawLinearGradient(cg, innerGrad,
+                                CGPointMake(CGRectGetMidX(ir), CGRectGetMaxY(ir)),
+                                CGPointMake(CGRectGetMidX(ir), CGRectGetMidY(ir)), 0);
+    CGGradientRelease(innerGrad);
+    CGPathRelease(inner);
+    CGContextRestoreGState(cg);
+
+    CGPathRelease(capsule);
+    CGColorSpaceRelease(cs);
+}
+
+static void EN10AnnoDrawGlassIndicator(CGContextRef cg, NSRect ind)
+{
+    CGRect r = NSRectToCGRect(ind);
+    CGFloat rad = r.size.height / 2.0;
+    CGPathRef path = CGPathCreateWithRoundedRect(CGRectInset(r, 0.5, 0.5), rad - 0.5, rad - 0.5, NULL);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGFloat twoLocs[2] = {0.0, 0.96};
+
+    /* 悬浮投影 + 绿色底 */
+    CGContextSaveGState(cg);
+    CGContextSetShadowWithColor(cg, CGSizeMake(0.0, -3.0), 9.0,
+                                EN10AnnoRGBA(45, 195, 96, 0.42).CGColor);
+    CGContextSetFillColorWithColor(cg, EN10AnnoRGBA(45, 195, 96, 0.96).CGColor);
+    CGContextAddPath(cg, path);
+    CGContextFillPath(cg);
+    CGContextRestoreGState(cg);
+
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, path);
+    CGContextClip(cg);
+
+    NSArray *bodyColors = @[
+        (id)EN10AnnoRGBA(104, 236, 148, 0.98).CGColor,
+        (id)EN10AnnoRGBA(45, 195, 96, 0.98).CGColor,
+        (id)EN10AnnoRGBA(27, 160, 76, 0.98).CGColor
+    ];
+    CGFloat bodyLocs[3] = {0.0, 0.46, 1.0};
+    CGGradientRef body = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)bodyColors, bodyLocs);
+    CGContextDrawLinearGradient(cg, body,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
+    CGGradientRelease(body);
+
+    /* 顶部镜面反射 */
+    NSArray *hiColors = @[(id)EN10AnnoWhite(0.52).CGColor, (id)EN10AnnoWhite(0.0).CGColor];
+    CGGradientRef hi = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)hiColors, twoLocs);
+    CGContextSaveGState(cg);
+    CGContextTranslateCTM(cg, CGRectGetMidX(r) - r.size.width * 0.12, CGRectGetMaxY(r) - 2.0);
+    CGContextScaleCTM(cg, 1.0, 0.42);
+    CGContextDrawRadialGradient(cg, hi, CGPointZero, 0.0, CGPointZero, r.size.width * 0.44, 0);
+    CGContextRestoreGState(cg);
+    CGGradientRelease(hi);
+
+    /* 底部压暗，让玻璃块有厚度 */
+    NSArray *shadeColors = @[(id)EN10AnnoRGBA(0, 72, 30, 0.30).CGColor,
+                             (id)EN10AnnoRGBA(0, 72, 30, 0.0).CGColor];
+    CGGradientRef shade = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)shadeColors, twoLocs);
+    CGContextDrawLinearGradient(cg, shade,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r) + 16.0), 0);
+    CGGradientRelease(shade);
+    CGContextRestoreGState(cg);
+
+    /* 内缘描边 */
+    CGContextSaveGState(cg);
+    CGContextAddPath(cg, path);
+    CGContextSetLineWidth(cg, 1.2);
+    CGContextReplacePathWithStrokedPath(cg);
+    CGContextClip(cg);
+    NSArray *rimColors = @[(id)EN10AnnoWhite(0.66).CGColor,
+                           (id)EN10AnnoWhite(0.12).CGColor,
+                           (id)EN10AnnoWhite(0.32).CGColor];
+    CGFloat rimLocs[3] = {0.0, 0.55, 1.0};
+    CGGradientRef rim = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)rimColors, rimLocs);
+    CGContextDrawLinearGradient(cg, rim,
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r)),
+                                CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)), 0);
+    CGGradientRelease(rim);
+    CGContextRestoreGState(cg);
+
+    CGPathRelease(path);
+    CGColorSpaceRelease(cs);
 }
 
 @interface EN10AnnoToolbarView : NSView
@@ -574,9 +1574,15 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
 @property (nonatomic, strong) NSArray<EN10AnnoTBItem *> *items;
 @property (nonatomic, assign) NSInteger hoveredIndex;
 @property (nonatomic, assign) NSInteger pressedIndex;
-@property (nonatomic, assign) NSInteger flashedIndex;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
+@property (nonatomic, assign) CGFloat indicatorX;
+@property (nonatomic, assign) CGFloat indicatorTargetX;
+@property (nonatomic, assign) BOOL indicatorReady;
+@property (nonatomic, strong) NSTimer *indicatorTimer;
 - (NSSize)preferredSize;
+- (void)reloadItems;
+- (void)stopIndicatorTimer;
+- (NSRect)screenRectForKind:(EN10AnnoTBItemKind)kind;
 @end
 
 @implementation EN10AnnoToolbarView
@@ -587,7 +1593,6 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     if (self) {
         _hoveredIndex = -1;
         _pressedIndex = -1;
-        _flashedIndex = -1;
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
     }
@@ -599,108 +1604,117 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
 
 - (NSSize)preferredSize
 {
-    NSInteger penCount = (NSInteger)self.controller.palette.count;
-    return NSMakeSize(EN10AnnoToolbarWidthForPenCount(penCount), kAnnoToolbarHeight);
+    return NSMakeSize(EN10AnnoToolbarWidth(), kAnnoToolbarHeight);
 }
 
-- (void)rebuildItems
+- (void)dealloc
 {
-    if (self.controller.palette.count == 0) {
-        self.items = @[];
-        return;
+    [_indicatorTimer invalidate];
+}
+
+- (void)stopIndicatorTimer
+{
+    [self.indicatorTimer invalidate];
+    self.indicatorTimer = nil;
+}
+
+- (void)startIndicatorTimer
+{
+    if (self.indicatorTimer) return;
+    self.indicatorTimer = [NSTimer timerWithTimeInterval:1.0 / 60.0
+                                                  target:self
+                                                selector:@selector(indicatorTick:)
+                                                userInfo:nil
+                                                 repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.indicatorTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)indicatorTick:(NSTimer *)timer
+{
+    CGFloat delta = self.indicatorTargetX - self.indicatorX;
+    if (fabs(delta) < 0.4) {
+        self.indicatorX = self.indicatorTargetX;
+        [self stopIndicatorTimer];
+    } else {
+        self.indicatorX += delta * 0.26;
     }
+    [self setNeedsDisplay:YES];
+}
+
+- (EN10AnnoTBItem *)addItem:(EN10AnnoTBItemKind)kind icon:(uint32_t)icon label:(NSString *)label
+                    tooltip:(NSString *)tooltip width:(CGFloat)width x:(CGFloat *)px
+{
+    EN10AnnoTBItem *item = [[EN10AnnoTBItem alloc] init];
+    item.kind = kind;
+    item.icon = icon;
+    item.label = label;
+    item.tooltip = tooltip;
+    item.rect = NSMakeRect(*px, kAnnoToolbarPadding, width, kAnnoToolItemH);
+    item.enabled = YES;
+    item.isTool = (kind == EN10AnnoTBItemPen || kind == EN10AnnoTBItemEraser);
+    *px += width;
+    return item;
+}
+
+- (void)reloadItems
+{
+    if (!self.controller) return;
     NSMutableArray<EN10AnnoTBItem *> *items = [NSMutableArray array];
-    CGFloat x = 12.0; /* 左侧内边距 */
-    CGFloat y = kAnnoToolbarItemY;
-    CGFloat h = kAnnoToolbarItemHeight;
+    CGFloat x = kAnnoToolbarPadding;
 
-    EN10AnnoTBItem *status = [[EN10AnnoTBItem alloc] init];
-    status.kind = EN10AnnoTBItemStatus;
-    status.label = self.controller.capturing ? @"批注中" : (self.controller.hasStrokes ? @"点笔继续批注" : @"点笔开始批注");
-    status.rect = NSMakeRect(x, y, 128.0, h);
-    [items addObject:status];
-    x += 128.0 + 8.0;
+    [items addObject:[self addItem:EN10AnnoTBItemPen icon:EN10FAIconPen label:@"画笔"
+                           tooltip:@"画笔（点按开始批注；再点调整颜色和粗细）" width:kAnnoToolItemW x:&x]];
+    [items addObject:[self addItem:EN10AnnoTBItemEraser icon:EN10FAIconEraser label:@"橡皮"
+                           tooltip:@"橡皮" width:kAnnoToolItemW x:&x]];
+    [items addObject:[self addItem:EN10AnnoTBItemUndo icon:EN10FAIconUndo label:@"撤销"
+                           tooltip:@"撤销" width:kAnnoToolItemW x:&x]];
+    [items addObject:[self addItem:EN10AnnoTBItemClear icon:EN10FAIconTrash label:@"清空"
+                           tooltip:@"清空屏幕批注" width:kAnnoToolItemW x:&x]];
 
-    for (NSUInteger i = 0; i < self.controller.palette.count; i++) {
-        EN10AnnoTBItem *pen = [[EN10AnnoTBItem alloc] init];
-        pen.kind = EN10AnnoTBItemPen;
-        pen.penIndex = (NSInteger)i;
-        pen.label = [NSString stringWithFormat:@"画笔 %lu", (unsigned long)(i + 1)];
-        pen.rect = NSMakeRect(x, y, 30.0, h);
-        [items addObject:pen];
-        x += 30.0;
+    EN10AnnoTBItem *divider = [self addItem:EN10AnnoTBItemDivider icon:0 label:@"" tooltip:@""
+                                       width:kAnnoDividerMargin * 2.0 + 1.0 x:&x];
+    [items addObject:divider];
+
+    [items addObject:[self addItem:EN10AnnoTBItemStopKeep icon:EN10FAIconPause label:@"停止并保留"
+                           tooltip:@"停止批注并保留批注（不返回黑板）" width:kAnnoToolItemW x:&x]];
+    [items addObject:[self addItem:EN10AnnoTBItemStopClear icon:EN10FAIconBroom label:@"停止并清屏"
+                           tooltip:@"停止批注并清屏（不返回黑板）" width:kAnnoToolItemW x:&x]];
+    [items addObject:[self addItem:EN10AnnoTBItemReturn icon:EN10FAIconArrowLeft label:@"返回黑板"
+                           tooltip:@"停止批注、清屏并返回黑板" width:kAnnoToolItemW x:&x]];
+
+    for (EN10AnnoTBItem *item in items) {
+        if (item.kind == EN10AnnoTBItemUndo) item.enabled = self.controller.canUndoInk;
+        else if (item.kind == EN10AnnoTBItemClear) item.enabled = self.controller.hasInk;
     }
-    x += 8.0;
-
-    EN10AnnoTBItem *widthDown = [[EN10AnnoTBItem alloc] init];
-    widthDown.kind = EN10AnnoTBItemWidthDown;
-    widthDown.label = @"细";
-    widthDown.rect = NSMakeRect(x, y, 32.0, h);
-    [items addObject:widthDown];
-    x += 32.0 + 4.0;
-
-    EN10AnnoTBItem *widthUp = [[EN10AnnoTBItem alloc] init];
-    widthUp.kind = EN10AnnoTBItemWidthUp;
-    widthUp.label = @"粗";
-    widthUp.rect = NSMakeRect(x, y, 32.0, h);
-    [items addObject:widthUp];
-    x += 32.0 + 8.0;
-
-    EN10AnnoTBItem *eraser = [[EN10AnnoTBItem alloc] init];
-    eraser.kind = EN10AnnoTBItemEraser;
-    eraser.label = @"橡皮";
-    eraser.rect = NSMakeRect(x, y, 50.0, h);
-    [items addObject:eraser];
-    x += 50.0 + 4.0;
-
-    EN10AnnoTBItem *undo = [[EN10AnnoTBItem alloc] init];
-    undo.kind = EN10AnnoTBItemUndo;
-    undo.label = @"撤销";
-    undo.rect = NSMakeRect(x, y, 50.0, h);
-    [items addObject:undo];
-    x += 50.0 + 4.0;
-
-    EN10AnnoTBItem *clear = [[EN10AnnoTBItem alloc] init];
-    clear.kind = EN10AnnoTBItemClear;
-    clear.label = @"清空";
-    clear.rect = NSMakeRect(x, y, 50.0, h);
-    [items addObject:clear];
-    x += 50.0 + 8.0;
-
-    EN10AnnoTBItem *ink = [[EN10AnnoTBItem alloc] init];
-    ink.kind = EN10AnnoTBItemInk;
-    ink.label = self.controller.inkVisible ? @"隐藏墨迹" : @"显示墨迹";
-    ink.rect = NSMakeRect(x, y, 76.0, h);
-    [items addObject:ink];
-    x += 76.0 + 4.0;
-
-    EN10AnnoTBItem *pass = [[EN10AnnoTBItem alloc] init];
-    pass.kind = EN10AnnoTBItemPassThrough;
-    pass.label = self.controller.capturing ? @"穿透" : @"穿透中";
-    pass.rect = NSMakeRect(x, y, 76.0, h);
-    [items addObject:pass];
-    x += 76.0 + 8.0;
-
-    EN10AnnoTBItem *stop = [[EN10AnnoTBItem alloc] init];
-    stop.kind = EN10AnnoTBItemStop;
-    stop.label = @"停止批注";
-    stop.rect = NSMakeRect(x, y, 86.0, h);
-    [items addObject:stop];
-
     self.items = items;
-}
 
-- (BOOL)itemEnabled:(EN10AnnoTBItem *)item
-{
-    if (item.kind == EN10AnnoTBItemUndo || item.kind == EN10AnnoTBItemClear) {
-        return self.controller.hasStrokes;
+    /* 悬停提示（三个停止按钮写清完整功能） */
+    [self removeAllToolTips];
+    for (EN10AnnoTBItem *item in items) {
+        if (item.kind == EN10AnnoTBItemDivider || item.tooltip.length == 0) continue;
+        [self addToolTipRect:item.rect owner:self userData:(__bridge void *)item];
     }
-    return YES;
+
+    /* 绿色指示块跟随当前工具（画笔 / 橡皮） */
+    CGFloat targetX = 0;
+    for (EN10AnnoTBItem *item in items) {
+        BOOL active = (item.kind == EN10AnnoTBItemPen && !self.controller.eraserSelected) ||
+                      (item.kind == EN10AnnoTBItemEraser && self.controller.eraserSelected);
+        if (active) { targetX = item.rect.origin.x; break; }
+    }
+    if (!self.indicatorReady) {
+        self.indicatorReady = YES;
+        self.indicatorX = targetX;
+        self.indicatorTargetX = targetX;
+    } else if (fabs(targetX - self.indicatorTargetX) > 0.1) {
+        self.indicatorTargetX = targetX;
+        [self startIndicatorTimer];
+    }
+    [self setNeedsDisplay:YES];
 }
 
 - (NSInteger)indexAtPoint:(NSPoint)point
 {
-    [self rebuildItems];
     for (NSUInteger i = 0; i < self.items.count; i++) {
         if (NSPointInRect(point, self.items[i].rect)) return (NSInteger)i;
     }
@@ -717,6 +1731,13 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     [self addTrackingArea:self.trackingArea];
 }
 
+- (NSString *)view:(NSView *)view stringForToolTip:(NSToolTipTag)tag point:(NSPoint)point userData:(void *)userData
+{
+    if (!userData) return nil;
+    EN10AnnoTBItem *item = (__bridge EN10AnnoTBItem *)userData;
+    return item.tooltip;
+}
+
 - (void)mouseMoved:(NSEvent *)event
 {
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
@@ -727,10 +1748,7 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     }
 }
 
-- (void)mouseEntered:(NSEvent *)event
-{
-    [self mouseMoved:event];
-}
+- (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
 
 - (void)mouseExited:(NSEvent *)event
 {
@@ -745,16 +1763,18 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     NSInteger idx = [self indexAtPoint:point];
     if (idx < 0) {
+        [self.controller closeTransientPanel];
         [self.window performWindowDragWithEvent:event];
         return;
     }
     EN10AnnoTBItem *item = self.items[(NSUInteger)idx];
-    if (item.kind == EN10AnnoTBItemStatus) {
-        /* 状态文字不是按钮，按住它也能拖动工具栏 */
+    if (item.kind == EN10AnnoTBItemDivider) {
+        [self.controller closeTransientPanel];
         [self.window performWindowDragWithEvent:event];
         return;
     }
-    if (![self itemEnabled:item]) return;
+    if (!item.enabled) return;
+    if (!item.isTool) [self.controller closeTransientPanel];
     self.pressedIndex = idx;
     [self setNeedsDisplay:YES];
 }
@@ -777,202 +1797,694 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     if (pressed < 0) return;
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     NSInteger idx = [self indexAtPoint:point];
-    if (idx != pressed) {
+    if (idx != pressed || pressed >= (NSInteger)self.items.count) {
         [self setNeedsDisplay:YES];
         return;
     }
-    [self rebuildItems];
-    if (pressed >= (NSInteger)self.items.count) return;
     EN10AnnoTBItem *item = self.items[(NSUInteger)pressed];
-    if (![self itemEnabled:item]) return;
-
-    self.flashedIndex = pressed;
     [self setNeedsDisplay:YES];
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        EN10AnnoToolbarView *strongSelf = weakSelf;
-        if (strongSelf.flashedIndex == pressed) {
-            strongSelf.flashedIndex = -1;
-            [strongSelf setNeedsDisplay:YES];
-        }
-    });
+    if (!item.enabled) return;
 
     EN10ScreenAnnotationController *controller = self.controller;
     switch (item.kind) {
-        case EN10AnnoTBItemPen:
-            [controller selectPenFromToolbar:item.penIndex];
-            break;
-        case EN10AnnoTBItemWidthDown:
-            [controller widthDownFromToolbar];
-            break;
-        case EN10AnnoTBItemWidthUp:
-            [controller widthUpFromToolbar];
-            break;
-        case EN10AnnoTBItemEraser:
-            [controller selectEraserFromToolbar];
-            break;
-        case EN10AnnoTBItemUndo:
-            [controller undoFromToolbar];
-            break;
-        case EN10AnnoTBItemClear:
-            [controller clearFromToolbar];
-            break;
-        case EN10AnnoTBItemInk:
-            [controller toggleInkFromToolbar];
-            break;
-        case EN10AnnoTBItemPassThrough:
-            [controller togglePassthroughFromToolbar];
-            break;
-        case EN10AnnoTBItemStop:
-            [controller stopFromToolbar];
-            break;
-        case EN10AnnoTBItemStatus:
-            break;
+        case EN10AnnoTBItemPen:       [controller toolbarSelectPen]; break;
+        case EN10AnnoTBItemEraser:    [controller toolbarSelectEraser]; break;
+        case EN10AnnoTBItemUndo:      [controller toolbarUndo]; break;
+        case EN10AnnoTBItemClear:     [controller toolbarClear]; break;
+        case EN10AnnoTBItemStopKeep:  [controller toolbarStopKeep]; break;
+        case EN10AnnoTBItemStopClear: [controller toolbarStopClear]; break;
+        case EN10AnnoTBItemReturn:    [controller toolbarReturnToBoard]; break;
+        default: break;
     }
 }
 
-/* ---- 绘制工具栏 ---- */
-
-- (void)drawText:(NSString *)text inRect:(NSRect)rect font:(NSFont *)font color:(NSColor *)color
+- (NSRect)screenRectForKind:(EN10AnnoTBItemKind)kind
 {
-    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
-    para.alignment = NSTextAlignmentCenter;
-    para.lineBreakMode = NSLineBreakByClipping;
-    NSDictionary *attrs = @{
-        NSFontAttributeName: font,
-        NSForegroundColorAttributeName: color,
-        NSParagraphStyleAttributeName: para
-    };
-    NSSize size = [text sizeWithAttributes:attrs];
-    NSRect drawRect = NSMakeRect(rect.origin.x,
-                                 rect.origin.y + (rect.size.height - size.height) / 2.0,
-                                 rect.size.width,
-                                 size.height);
-    [text drawInRect:drawRect withAttributes:attrs];
+    for (EN10AnnoTBItem *item in self.items) {
+        if (item.kind == kind) {
+            NSRect winRect = [self convertRect:item.rect toView:nil];
+            return [self.window convertRectToScreen:winRect];
+        }
+    }
+    NSRect winRect = [self convertRect:self.bounds toView:nil];
+    return [self.window convertRectToScreen:winRect];
 }
 
-- (void)drawRoundedBackground:(NSRect)rect color:(NSColor *)color radius:(CGFloat)radius
+- (void)drawItemButton:(EN10AnnoTBItem *)item index:(NSUInteger)index
 {
-    [color setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] fill];
+    BOOL hovered = (self.hoveredIndex == (NSInteger)index);
+    BOOL pressed = (self.pressedIndex == (NSInteger)index);
+    BOOL active = (item.kind == EN10AnnoTBItemPen && !self.controller.eraserSelected) ||
+                  (item.kind == EN10AnnoTBItemEraser && self.controller.eraserSelected);
+
+    NSRect rect = item.rect;
+    if (!active && item.enabled && (pressed || hovered)) {
+        NSRect pill = NSInsetRect(rect, 1.0, 0.0);
+        NSBezierPath *pillPath = [NSBezierPath bezierPathWithRoundedRect:pill
+                                                                 xRadius:kAnnoToolItemH / 2.0
+                                                                 yRadius:kAnnoToolItemH / 2.0];
+        [pressed ? EN10AnnoWhite(0.18) : EN10AnnoWhite(0.09) setFill];
+        [pillPath fill];
+        if (hovered) {
+            [EN10AnnoWhite(0.16) setStroke];
+            pillPath.lineWidth = 1.0;
+            [pillPath stroke];
+        }
+    }
+
+    NSColor *color;
+    if (active) color = [NSColor whiteColor];
+    else if (!item.enabled) color = EN10AnnoWhite(0.30);
+    else if (hovered) color = EN10AnnoWhite(0.96);
+    else color = EN10AnnoWhite(0.70);
+
+    NSRect iconRect = NSMakeRect(rect.origin.x, rect.origin.y + 19.0, rect.size.width, 22.0);
+    NSRect labelRect = NSMakeRect(rect.origin.x, rect.origin.y + 6.0, rect.size.width, 13.0);
+    EN10AnnoDrawIcon(item.icon, iconRect, color, 18.0);
+    EN10AnnoDrawText(item.label, labelRect, [NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular],
+                     color, NSTextAlignmentCenter, 0.0);
 }
 
 - (void)drawRect:(NSRect)dirtyRect
 {
     if (!self.controller) return;
-    [self rebuildItems];
+    CGContextRef cg = [NSGraphicsContext currentContext].CGContext;
+    if (!cg) return;
 
-    /* 细描边：压在任意桌面 / 应用上都能看清工具栏边界 */
-    NSBezierPath *border = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
-                                                           xRadius:kAnnoToolbarCorner
-                                                           yRadius:kAnnoToolbarCorner];
-    [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
-    border.lineWidth = 1.0;
-    [border stroke];
+    /* iPad 液态玻璃胶囊：折射高光 + 渐变内缘 */
+    EN10AnnoDrawLiquidGlassCapsule(cg, self.bounds, kAnnoToolbarCorner);
 
-    NSFont *buttonFont = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
-    NSFont *statusFont = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
-    BOOL capturing = self.controller.capturing;
-    BOOL hasStrokes = self.controller.hasStrokes;
+    /* 玻璃质感绿色指示块（在按钮下面） */
+    if (self.indicatorReady) {
+        NSRect ind = NSMakeRect(self.indicatorX, kAnnoToolbarPadding, kAnnoToolItemW, kAnnoToolItemH);
+        EN10AnnoDrawGlassIndicator(cg, ind);
+    }
 
     for (NSUInteger i = 0; i < self.items.count; i++) {
         EN10AnnoTBItem *item = self.items[i];
-        NSRect rect = item.rect;
-        BOOL hovered = (self.hoveredIndex == (NSInteger)i);
-        BOOL pressed = (self.pressedIndex == (NSInteger)i);
-        BOOL flashed = (self.flashedIndex == (NSInteger)i);
-
-        if (item.kind == EN10AnnoTBItemStatus) {
-            /* 状态：圆点 + 提示文字。待批注为橙色，批注中为品牌绿 */
-            NSColor *dotColor = capturing ? EN10AnnoColor(0x2DC360, 0.95) : EN10AnnoColor(0xFF9F0A, 0.95);
-            NSRect dotRect = NSMakeRect(rect.origin.x + 6.0, NSMidY(rect) - 4.0, 8.0, 8.0);
-            [dotColor setFill];
-            [[NSBezierPath bezierPathWithOvalInRect:dotRect] fill];
-            NSDictionary *attrs = @{
-                NSFontAttributeName: statusFont,
-                NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.78]
-            };
-            NSString *text = item.label;
-            NSSize tsz = [text sizeWithAttributes:attrs];
-            NSPoint tp = NSMakePoint(NSMaxX(dotRect) + 6.0, NSMidY(rect) - tsz.height / 2.0);
-            [text drawAtPoint:tp withAttributes:attrs];
+        if (item.kind == EN10AnnoTBItemDivider) {
+            NSRect r = NSMakeRect(NSMidX(item.rect) - 0.5, NSMidY(item.rect) - 12.0, 1.0, 24.0);
+            NSBezierPath *dp = [NSBezierPath bezierPathWithRoundedRect:r xRadius:0.5 yRadius:0.5];
+            [EN10AnnoWhite(0.26) setFill];
+            [dp fill];
+            NSRect hl = NSMakeRect(NSMinX(r) - 1.0, NSMaxY(r) - 3.0, 2.0, 6.0);
+            [EN10AnnoWhite(0.18) setFill];
+            NSRectFill(hl);
             continue;
         }
+        [self drawItemButton:item index:i];
+    }
+}
 
-        if (item.kind == EN10AnnoTBItemPen) {
-            if (hovered || pressed) {
-                [self drawRoundedBackground:NSInsetRect(rect, 1.0, 6.0)
-                                      color:[NSColor colorWithWhite:1.0 alpha:(pressed ? 0.22 : 0.14)]
-                                     radius:9.0];
+@end
+
+/* ========== 二级面板：画笔（.tp 同款）/ 橡皮（#submenu 同款） ========== */
+
+static const CGFloat kAnnoPenPanelW = 300.0;
+static const CGFloat kAnnoPenPanelH = 111.0;
+static const CGFloat kAnnoEraserPanelW = 300.0;
+static const CGFloat kAnnoEraserPanelH = 207.0;
+
+static NSSize EN10AnnoPanelSize(EN10AnnoPanelKind kind)
+{
+    if (kind == EN10AnnoPanelKindEraser) return NSMakeSize(kAnnoEraserPanelW, kAnnoEraserPanelH);
+    return NSMakeSize(kAnnoPenPanelW, kAnnoPenPanelH);
+}
+
+typedef NS_ENUM(NSInteger, EN10AnnoPanelPress) {
+    EN10AnnoPanelPressNone = 0,
+    EN10AnnoPanelPressPin,
+    EN10AnnoPanelPressClose,
+    EN10AnnoPanelPressSwatch,
+    EN10AnnoPanelPressClear,
+    EN10AnnoPanelPressSlider,
+    EN10AnnoPanelPressGestureToggle
+};
+
+typedef NS_ENUM(NSInteger, EN10AnnoSliderKind) {
+    EN10AnnoSliderNone = 0,
+    EN10AnnoSliderPenWidth,
+    EN10AnnoSliderEraserSize,
+    EN10AnnoSliderGestureSens
+};
+
+@interface EN10AnnoPanelView : NSView
+@property (nonatomic, weak) EN10ScreenAnnotationController *controller;
+@property (nonatomic, assign) EN10AnnoPanelKind kind;
+@property (nonatomic, assign) BOOL pinned;
+@property (nonatomic, assign) NSInteger hoverSwatch;
+@property (nonatomic, assign) BOOL hoverPin;
+@property (nonatomic, assign) BOOL hoverClose;
+@property (nonatomic, assign) BOOL hoverClear;
+@property (nonatomic, assign) BOOL hoverSlider;
+@property (nonatomic, assign) BOOL hoverGestureToggle;
+@property (nonatomic, assign) BOOL hoverGestureSlider;
+@property (nonatomic, assign) EN10AnnoPanelPress pressKind;
+@property (nonatomic, assign) EN10AnnoSliderKind sliderKind;
+@property (nonatomic, assign) NSInteger pressIndex;
+@property (nonatomic, strong) NSTrackingArea *trackingArea;
+@end
+
+@implementation EN10AnnoPanelView
+
+- (instancetype)initWithFrame:(NSRect)frameRect
+{
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        _hoverSwatch = -1;
+        _pressKind = EN10AnnoPanelPressNone;
+        self.wantsLayer = YES;
+        self.layer.backgroundColor = [NSColor clearColor].CGColor;
+    }
+    return self;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (BOOL)isOpaque { return NO; }
+
+- (void)updateTrackingAreas
+{
+    [super updateTrackingAreas];
+    if (self.trackingArea) [self removeTrackingArea:self.trackingArea];
+    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                                 NSTrackingActiveAlways | NSTrackingInVisibleRect;
+    self.trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    [self addTrackingArea:self.trackingArea];
+}
+
+#pragma mark - 几何
+
+- (NSRect)penHeadRect
+{
+    CGFloat h = self.bounds.size.height;
+    return NSMakeRect(11.0, h - 36.0, self.bounds.size.width - 22.0, 26.0);
+}
+- (NSRect)pinRect
+{
+    NSRect head = [self penHeadRect];
+    return NSMakeRect(NSMaxX(head) - 28.0, head.origin.y, 28.0, 26.0);
+}
+- (NSRect)closeRect
+{
+    NSRect pin = [self pinRect];
+    return NSMakeRect(pin.origin.x - 2.0 - 26.0, pin.origin.y, 26.0, 26.0);
+}
+- (NSRect)swatchRect:(NSInteger)index
+{
+    CGFloat y = self.bounds.size.height - 71.0;
+    return NSMakeRect(11.0 + index * 32.0, y, 26.0, 26.0);
+}
+- (NSRect)penSliderRowRect
+{
+    return NSMakeRect(11.0, 11.0, self.bounds.size.width - 22.0, 20.0);
+}
+- (NSRect)penTrackRect
+{
+    NSRect row = [self penSliderRowRect];
+    return NSMakeRect(43.0, NSMidY(row) - 2.0, 196.0, 4.0);
+}
+/* 橡皮面板（300×207）：全部擦除 / 橡皮大小 / 手势橡皮开关 / 触发灵敏度 */
+- (NSRect)eraserClearRect
+{
+    return NSMakeRect(12.0, self.bounds.size.height - 12.0 - 38.0, self.bounds.size.width - 24.0, 38.0);
+}
+- (NSRect)eraserLabelRect
+{
+    NSRect clear = [self eraserClearRect];
+    return NSMakeRect(12.0, clear.origin.y - 8.0 - 15.0, self.bounds.size.width - 24.0, 15.0);
+}
+- (NSRect)eraserSliderRowRect
+{
+    NSRect label = [self eraserLabelRect];
+    return NSMakeRect(12.0, label.origin.y - 4.0 - 16.0, self.bounds.size.width - 24.0, 16.0);
+}
+- (NSRect)eraserTrackRect
+{
+    NSRect row = [self eraserSliderRowRect];
+    return NSMakeRect(12.0, NSMidY(row) - 2.0, self.bounds.size.width - 24.0, 4.0);
+}
+- (NSRect)eraserDividerRect
+{
+    NSRect slider = [self eraserSliderRowRect];
+    return NSMakeRect(12.0, slider.origin.y - 10.0, self.bounds.size.width - 24.0, 1.0);
+}
+- (NSRect)eraserGestureRowRect
+{
+    NSRect divider = [self eraserDividerRect];
+    return NSMakeRect(12.0, divider.origin.y - 10.0 - 28.0, self.bounds.size.width - 24.0, 28.0);
+}
+- (NSRect)eraserGestureToggleRect
+{
+    NSRect row = [self eraserGestureRowRect];
+    return NSMakeRect(NSMaxX(row) - 34.0, NSMidY(row) - 10.0, 34.0, 20.0);
+}
+- (NSRect)eraserGestureSubLabelRect
+{
+    NSRect row = [self eraserGestureRowRect];
+    return NSMakeRect(12.0, row.origin.y - 2.0 - 13.0, self.bounds.size.width - 24.0, 13.0);
+}
+- (NSRect)eraserGestureLabelRect
+{
+    NSRect sub = [self eraserGestureSubLabelRect];
+    return NSMakeRect(12.0, sub.origin.y - 8.0 - 15.0, self.bounds.size.width - 24.0, 15.0);
+}
+- (NSRect)eraserGestureSliderRowRect
+{
+    NSRect label = [self eraserGestureLabelRect];
+    return NSMakeRect(12.0, label.origin.y - 4.0 - 16.0, self.bounds.size.width - 24.0, 16.0);
+}
+- (NSRect)eraserGestureTrackRect
+{
+    NSRect row = [self eraserGestureSliderRowRect];
+    return NSMakeRect(12.0, NSMidY(row) - 2.0, self.bounds.size.width - 24.0, 4.0);
+}
+
+- (BOOL)eraserSizeSliderHitAtPoint:(NSPoint)point
+{
+    return NSPointInRect(point, NSInsetRect([self eraserSliderRowRect], -8.0, -6.0));
+}
+
+- (BOOL)eraserGestureSliderHitAtPoint:(NSPoint)point
+{
+    return NSPointInRect(point, NSInsetRect([self eraserGestureSliderRowRect], -8.0, -6.0));
+}
+
+- (BOOL)sliderHitAtPoint:(NSPoint)point
+{
+    NSRect row;
+    if (self.kind == EN10AnnoPanelKindPen) {
+        row = NSInsetRect([self penSliderRowRect], -8.0, -6.0);
+    } else {
+        return [self eraserSizeSliderHitAtPoint:point] || [self eraserGestureSliderHitAtPoint:point];
+    }
+    return NSPointInRect(point, row);
+}
+
+- (CGFloat)sliderValueForPoint:(NSPoint)point
+{
+    if (self.kind == EN10AnnoPanelKindPen || self.sliderKind == EN10AnnoSliderPenWidth) {
+        NSRect track = [self penTrackRect];
+        CGFloat t = (point.x - NSMinX(track)) / MAX(1.0, track.size.width);
+        t = MAX(0.0, MIN(1.0, t));
+        return round(1.0 + t * (24.0 - 1.0));
+    }
+    if (self.kind == EN10AnnoPanelKindEraser && self.sliderKind == EN10AnnoSliderGestureSens) {
+        NSRect track = [self eraserGestureTrackRect];
+        CGFloat t = (point.x - NSMinX(track)) / MAX(1.0, track.size.width);
+        t = MAX(0.0, MIN(1.0, t));
+        return round(t * 100.0);
+    }
+    NSRect track = [self eraserTrackRect];
+    CGFloat t = (point.x - NSMinX(track)) / MAX(1.0, track.size.width);
+    t = MAX(0.0, MIN(1.0, t));
+    return round(12.0 + t * (180.0 - 12.0));
+}
+
+- (void)updateHoverForPoint:(NSPoint)point
+{
+    NSInteger swatch = -1;
+    BOOL pin = NO, close = NO, clear = NO, slider = NO;
+    BOOL gestureToggle = NO, gestureSlider = NO;
+    if (self.kind == EN10AnnoPanelKindPen) {
+        pin = NSPointInRect(point, [self pinRect]);
+        if (self.pinned) close = NSPointInRect(point, [self closeRect]);
+        if (!pin && !close) {
+            for (NSInteger i = 0; i < 8; i++) {
+                if (NSPointInRect(point, [self swatchRect:i])) { swatch = i; break; }
             }
-            EN10AnnoPen *pen = self.controller.palette[(NSUInteger)item.penIndex];
-            BOOL selected = (self.controller.penIndex == item.penIndex) && !self.controller.eraserSelected;
-            CGFloat dotDiameter = 18.0;
-            NSRect dotRect = NSMakeRect(NSMidX(rect) - dotDiameter / 2.0,
-                                        NSMidY(rect) - dotDiameter / 2.0,
-                                        dotDiameter, dotDiameter);
-            [[pen.color colorWithAlphaComponent:MAX(pen.alpha, 0.86)] setFill];
-            NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:dotRect];
-            [dot fill];
+        }
+        slider = [self sliderHitAtPoint:point];
+    } else {
+        clear = NSPointInRect(point, [self eraserClearRect]);
+        gestureToggle = NSPointInRect(point, [self eraserGestureRowRect]);
+        gestureSlider = [self eraserGestureSliderHitAtPoint:point];
+        slider = [self eraserSizeSliderHitAtPoint:point];
+    }
+    if (swatch != self.hoverSwatch || pin != self.hoverPin || close != self.hoverClose ||
+        clear != self.hoverClear || slider != self.hoverSlider ||
+        gestureToggle != self.hoverGestureToggle || gestureSlider != self.hoverGestureSlider) {
+        self.hoverSwatch = swatch;
+        self.hoverPin = pin;
+        self.hoverClose = close;
+        self.hoverClear = clear;
+        self.hoverSlider = slider;
+        self.hoverGestureToggle = gestureToggle;
+        self.hoverGestureSlider = gestureSlider;
+        [self setNeedsDisplay:YES];
+    }
+}
+
+#pragma mark - 鼠标
+
+- (void)mouseMoved:(NSEvent *)event
+{
+    [self updateHoverForPoint:[self convertPoint:event.locationInWindow fromView:nil]];
+}
+- (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
+- (void)mouseExited:(NSEvent *)event
+{
+    self.hoverSwatch = -1;
+    self.hoverPin = self.hoverClose = self.hoverClear = self.hoverSlider = NO;
+    self.hoverGestureToggle = self.hoverGestureSlider = NO;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDown:(NSEvent *)event
+{
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    self.pressKind = EN10AnnoPanelPressNone;
+    self.sliderKind = EN10AnnoSliderNone;
+    self.pressIndex = -1;
+
+    if (self.kind == EN10AnnoPanelKindPen) {
+        if (self.pinned && NSPointInRect(point, [self closeRect])) {
+            self.pressKind = EN10AnnoPanelPressClose;
+        } else if (NSPointInRect(point, [self pinRect])) {
+            self.pressKind = EN10AnnoPanelPressPin;
+        } else if (self.pinned && NSPointInRect(point, [self penHeadRect])) {
+            [self.window performWindowDragWithEvent:event];
+            return;
+        } else {
+            for (NSInteger i = 0; i < 8; i++) {
+                if (NSPointInRect(point, [self swatchRect:i])) {
+                    self.pressKind = EN10AnnoPanelPressSwatch;
+                    self.pressIndex = i;
+                    break;
+                }
+            }
+            if (self.pressKind == EN10AnnoPanelPressNone && [self sliderHitAtPoint:point]) {
+                self.pressKind = EN10AnnoPanelPressSlider;
+                self.sliderKind = EN10AnnoSliderPenWidth;
+                [self applySliderForPoint:point];
+                return;
+            }
+        }
+    } else {
+        if (NSPointInRect(point, [self eraserClearRect])) {
+            self.pressKind = EN10AnnoPanelPressClear;
+        } else if (NSPointInRect(point, [self eraserGestureRowRect])) {
+            self.pressKind = EN10AnnoPanelPressGestureToggle;
+        } else if ([self eraserGestureSliderHitAtPoint:point]) {
+            self.pressKind = EN10AnnoPanelPressSlider;
+            self.sliderKind = EN10AnnoSliderGestureSens;
+            [self applySliderForPoint:point];
+            return;
+        } else if ([self eraserSizeSliderHitAtPoint:point]) {
+            self.pressKind = EN10AnnoPanelPressSlider;
+            self.sliderKind = EN10AnnoSliderEraserSize;
+            [self applySliderForPoint:point];
+            return;
+        }
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)applySliderForPoint:(NSPoint)point
+{
+    CGFloat value = [self sliderValueForPoint:point];
+    if (self.kind == EN10AnnoPanelKindPen || self.sliderKind == EN10AnnoSliderPenWidth) {
+        [self.controller setPenWidthValue:value];
+    } else if (self.sliderKind == EN10AnnoSliderGestureSens) {
+        [self.controller setGestureSensitivityValue:value];
+    } else {
+        [self.controller setEraserSizeValue:value];
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)mouseDragged:(NSEvent *)event
+{
+    if (self.pressKind != EN10AnnoPanelPressSlider) return;
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    [self applySliderForPoint:point];
+}
+
+- (void)mouseUp:(NSEvent *)event
+{
+    NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    EN10AnnoPanelPress press = self.pressKind;
+    NSInteger index = self.pressIndex;
+    self.pressKind = EN10AnnoPanelPressNone;
+    self.pressIndex = -1;
+    if (press == EN10AnnoPanelPressPin) {
+        [self.controller togglePanelPin];
+    } else if (press == EN10AnnoPanelPressClose) {
+        [self.controller closeSecondaryPanel];
+    } else if (press == EN10AnnoPanelPressSwatch) {
+        if (index >= 0 && NSPointInRect(point, [self swatchRect:index])) {
+            [self.controller selectPenColorAtIndex:index];
+        }
+    } else if (press == EN10AnnoPanelPressClear) {
+        if (NSPointInRect(point, [self eraserClearRect])) {
+            [self.controller eraserPanelClearAll];
+        }
+    } else if (press == EN10AnnoPanelPressGestureToggle) {
+        if (NSPointInRect(point, [self eraserGestureRowRect])) {
+            [self.controller toggleGestureEraser];
+        }
+    }
+    [self setNeedsDisplay:YES];
+}
+
+#pragma mark - 绘制
+
+- (void)drawPenSliderInRow:(NSRect)row track:(NSRect)track value:(CGFloat)value
+{
+    EN10AnnoDrawText(@"粗细", NSMakeRect(11.0, row.origin.y, 24.0, row.size.height),
+                     [NSFont systemFontOfSize:11.0], EN10AnnoWhite(0.55), NSTextAlignmentLeft, 0.0);
+
+    NSBezierPath *trackPath = [NSBezierPath bezierPathWithRoundedRect:track xRadius:2.0 yRadius:2.0];
+    [EN10AnnoWhite(0.24) setFill];
+    [trackPath fill];
+
+    CGFloat t = (value - 1.0) / (24.0 - 1.0);
+    t = MAX(0.0, MIN(1.0, t));
+    CGFloat thumbX = NSMinX(track) + t * track.size.width;
+    NSPoint center = NSMakePoint(thumbX, NSMidY(row));
+    NSBezierPath *thumb = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(center.x - 7.0, center.y - 7.0, 14.0, 14.0)];
+    [[NSColor whiteColor] setFill];
+    [thumb fill];
+    [EN10AnnoRGBA(45, 195, 96, 1.0) setStroke];
+    thumb.lineWidth = 2.0;
+    [thumb stroke];
+
+    NSString *valueText = [NSString stringWithFormat:@"%ld", (long)lround(value)];
+    EN10AnnoDrawText(valueText, NSMakeRect(247.0, row.origin.y, 16.0, row.size.height),
+                     [NSFont systemFontOfSize:11.0 weight:NSFontWeightBold], [NSColor whiteColor],
+                     NSTextAlignmentRight, 0.0);
+    EN10AnnoDrawText(@"px", NSMakeRect(267.0, row.origin.y, 14.0, row.size.height),
+                     [NSFont systemFontOfSize:11.0], EN10AnnoWhite(0.55), NSTextAlignmentLeft, 0.0);
+}
+
+- (void)drawEraserSliderInRow:(NSRect)row track:(NSRect)track value:(CGFloat)value
+{
+    NSString *label = [NSString stringWithFormat:@"橡皮大小: %ldpx", (long)lround(value)];
+    NSRect labelRect = [self eraserLabelRect];
+    EN10AnnoDrawText(label, labelRect,
+                     [NSFont systemFontOfSize:11.0], EN10AnnoWhite(0.60), NSTextAlignmentLeft, 0.0);
+
+    NSBezierPath *trackPath = [NSBezierPath bezierPathWithRoundedRect:track xRadius:2.0 yRadius:2.0];
+    [EN10AnnoWhite(0.25) setFill];
+    [trackPath fill];
+
+    CGFloat t = (value - 12.0) / (180.0 - 12.0);
+    t = MAX(0.0, MIN(1.0, t));
+    CGFloat thumbX = NSMinX(track) + t * track.size.width;
+    NSPoint center = NSMakePoint(thumbX, NSMidY(row));
+    NSBezierPath *thumb = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(center.x - 8.0, center.y - 8.0, 16.0, 16.0)];
+    [[NSColor whiteColor] setFill];
+    [thumb fill];
+    [EN10AnnoRGBA(45, 195, 96, 1.0) setStroke];
+    thumb.lineWidth = 2.0;
+    [thumb stroke];
+}
+
+static NSString *EN10AnnoGestureSensText(CGFloat v)
+{
+    NSInteger iv = (NSInteger)lround(v);
+    if (v >= 80.0) return [NSString stringWithFormat:@"灵敏 %ld", (long)iv];
+    if (v >= 45.0) return [NSString stringWithFormat:@"适中 %ld", (long)iv];
+    if (v > 0.0) return [NSString stringWithFormat:@"迟钝 %ld", (long)iv];
+    return @"关闭";
+}
+
+- (void)drawGestureSwitchInRect:(NSRect)track on:(BOOL)on hover:(BOOL)hover
+{
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:track xRadius:track.size.height / 2.0
+                                                       yRadius:track.size.height / 2.0];
+    NSColor *offColor = EN10AnnoWhite(hover ? 0.28 : 0.20);
+    [on ? EN10AnnoRGBA(45, 195, 96, hover ? 1.0 : 0.92) : offColor setFill];
+    [bg fill];
+    if (on) {
+        [EN10AnnoWhite(0.30) setStroke];
+        bg.lineWidth = 1.0;
+        [bg stroke];
+    }
+    CGFloat knobD = track.size.height - 4.0;
+    CGFloat knobX = on ? NSMaxX(track) - knobD - 2.0 : NSMinX(track) + 2.0;
+    NSRect knobRect = NSMakeRect(knobX, NSMinY(track) + 2.0, knobD, knobD);
+    NSBezierPath *knob = [NSBezierPath bezierPathWithOvalInRect:knobRect];
+    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.98] setFill];
+    [knob fill];
+}
+
+- (void)drawGestureRowAndSensitivity
+{
+    EN10ScreenAnnotationController *ctl = self.controller;
+    NSRect row = [self eraserGestureRowRect];
+    if (self.hoverGestureToggle) {
+        [EN10AnnoWhite(0.06) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(row, -4.0, 0.0) xRadius:8.0 yRadius:8.0] fill];
+    }
+    BOOL on = ctl.gestureEraser;
+    EN10AnnoDrawIcon(EN10FAIconHand, NSMakeRect(NSMinX(row), row.origin.y, 20.0, row.size.height),
+                     on ? EN10AnnoRGBA(45, 195, 96, 1.0) : EN10AnnoWhite(0.52), 12.0);
+    NSRect toggle = [self eraserGestureToggleRect];
+    EN10AnnoDrawText(@"手势橡皮（笔模式可用）",
+                     NSMakeRect(NSMinX(row) + 22.0, row.origin.y, NSMinX(toggle) - NSMinX(row) - 28.0, row.size.height),
+                     [NSFont systemFontOfSize:11.5 weight:(on ? NSFontWeightMedium : NSFontWeightRegular)],
+                     EN10AnnoWhite(on ? 0.88 : 0.62), NSTextAlignmentLeft, 0.0);
+    [self drawGestureSwitchInRect:toggle on:on hover:self.hoverGestureToggle];
+
+    NSRect subRect = [self eraserGestureSubLabelRect];
+    EN10AnnoDrawText(@"手掌 / 大接触面在笔模式下直接擦除，抬手恢复书写", subRect,
+                     [NSFont systemFontOfSize:9.5], EN10AnnoWhite(0.42), NSTextAlignmentLeft, 0.0);
+
+    NSRect divider = [self eraserDividerRect];
+    [EN10AnnoWhite(0.10) setFill];
+    NSRectFill(divider);
+
+    NSRect labelRow = [self eraserGestureLabelRect];
+    EN10AnnoDrawText(@"触发灵敏度", NSMakeRect(NSMinX(labelRow), labelRow.origin.y, 120.0, labelRow.size.height),
+                     [NSFont systemFontOfSize:11.0], EN10AnnoWhite(on ? 0.62 : 0.42), NSTextAlignmentLeft, 0.0);
+    EN10AnnoDrawText(EN10AnnoGestureSensText(ctl.gestureSens),
+                     NSMakeRect(NSMidX(labelRow) - 20.0, labelRow.origin.y, labelRow.size.width / 2.0 + 20.0, labelRow.size.height),
+                     [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+                     EN10AnnoWhite(ctl.gestureSens > 0 ? (on ? 0.86 : 0.50) : 0.45),
+                     NSTextAlignmentRight, 0.0);
+
+    NSRect sliderRow = [self eraserGestureSliderRowRect];
+    NSRect track = [self eraserGestureTrackRect];
+    NSBezierPath *trackPath = [NSBezierPath bezierPathWithRoundedRect:track xRadius:2.0 yRadius:2.0];
+    [EN10AnnoWhite(0.22) setFill];
+    [trackPath fill];
+    CGFloat t = MAX(0.0, MIN(1.0, ctl.gestureSens / 100.0));
+    CGFloat thumbX = NSMinX(track) + t * track.size.width;
+    if (thumbX > NSMinX(track) + 0.5) {
+        NSRect fillRect = NSMakeRect(NSMinX(track), NSMinY(track), thumbX - NSMinX(track), track.size.height);
+        [[(on ? EN10AnnoRGBA(45, 195, 96, 0.95) : EN10AnnoWhite(0.42)) colorWithAlphaComponent:(on ? 0.95 : 0.42)] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:fillRect xRadius:2.0 yRadius:2.0] fill];
+    }
+    NSPoint center = NSMakePoint(thumbX, NSMidY(sliderRow));
+    NSBezierPath *thumb = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(center.x - 7.0, center.y - 7.0, 14.0, 14.0)];
+    [[NSColor whiteColor] setFill];
+    [thumb fill];
+    [(on ? EN10AnnoRGBA(45, 195, 96, 1.0) : EN10AnnoWhite(0.55)) setStroke];
+    thumb.lineWidth = 2.0;
+    [thumb stroke];
+}
+
+- (void)drawRect:(NSRect)dirtyRect
+{
+    if (!self.controller) return;
+    CGFloat radius = (self.kind == EN10AnnoPanelKindPen) ? 16.0 : 18.0;
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                       xRadius:radius yRadius:radius];
+    if (self.kind == EN10AnnoPanelKindPen) {
+        [EN10AnnoRGBA(30, 42, 55, 0.97) setFill];
+    } else {
+        [EN10AnnoRGBA(30, 42, 55, 0.95) setFill];
+    }
+    [bg fill];
+    [EN10AnnoWhite(self.kind == EN10AnnoPanelKindPen ? 0.16 : 0.18) setStroke];
+    bg.lineWidth = 1.0;
+    [bg stroke];
+
+    if (self.kind == EN10AnnoPanelKindPen) {
+        NSRect head = [self penHeadRect];
+        EN10AnnoDrawText(@"画笔", NSMakeRect(head.origin.x, head.origin.y, 120.0, head.size.height),
+                         [NSFont systemFontOfSize:12.0 weight:NSFontWeightBold], EN10AnnoWhite(0.62),
+                         NSTextAlignmentLeft, 0.6);
+
+        /* 图钉 */
+        NSRect pin = [self pinRect];
+        NSColor *pinColor = self.pinned ? EN10AnnoRGBA(45, 195, 96, 1.0)
+                                        : (self.hoverPin ? [NSColor whiteColor] : EN10AnnoWhite(0.58));
+        if (self.pinned || self.hoverPin) {
+            NSColor *bgColor = self.pinned
+                ? (self.hoverPin ? EN10AnnoRGBA(45, 195, 96, 0.30) : EN10AnnoRGBA(45, 195, 96, 0.20))
+                : EN10AnnoWhite(0.12);
+            [bgColor setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:pin xRadius:8.0 yRadius:8.0] fill];
+        }
+        EN10AnnoDrawIconRotated(EN10FAIconPin, NSMakePoint(NSMidX(pin), NSMidY(pin)),
+                                pinColor, 13.0, self.pinned ? 0.0 : -18.0);
+
+        if (self.pinned) {
+            /* 拖动横条 */
+            NSRect grip = NSMakeRect(NSMidX(head) - 22.0, NSMidY(head) - 1.5, 44.0, 3.0);
+            [EN10AnnoWhite(0.32) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:grip xRadius:1.5 yRadius:1.5] fill];
+
+            /* 关闭 */
+            NSRect close = [self closeRect];
+            if (self.hoverClose) {
+                [EN10AnnoRGBA(255, 59, 48, 0.28) setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:close xRadius:8.0 yRadius:8.0] fill];
+            }
+            EN10AnnoDrawIcon(EN10FAIconClose, close,
+                             self.hoverClose ? EN10AnnoRGBA(255, 139, 133, 1.0) : EN10AnnoWhite(0.55), 11.0);
+        }
+
+        /* 颜色色块 */
+        NSArray<NSString *> *hexes = EN10AnnoPaletteHexes();
+        for (NSInteger i = 0; i < (NSInteger)hexes.count; i++) {
+            NSRect sr = [self swatchRect:i];
+            NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:sr xRadius:8.0 yRadius:8.0];
+            [EN10AnnoColorFromHex(hexes[(NSUInteger)i], 1.0) setFill];
+            [path fill];
+            BOOL selected = (self.controller.penColorIndex == i);
             if (selected) {
-                NSRect ringRect = NSInsetRect(dotRect, -4.0, -4.0);
-                NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:ringRect];
-                [[NSColor whiteColor] setStroke];
+                [EN10AnnoWhite(0.16) setStroke];
+                NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(sr, -1.0, -1.0)
+                                                                     xRadius:9.0 yRadius:9.0];
                 ring.lineWidth = 2.0;
                 [ring stroke];
+                [[NSColor whiteColor] setStroke];
+                NSBezierPath *inner = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(sr, 1.5, 1.5)
+                                                                     xRadius:6.5 yRadius:6.5];
+                inner.lineWidth = 2.0;
+                [inner stroke];
+            } else if (self.hoverSwatch == i) {
+                [EN10AnnoWhite(0.55) setStroke];
+                NSBezierPath *hoverPath = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(sr, 0.75, 0.75)
+                                                                         xRadius:7.5 yRadius:7.5];
+                hoverPath.lineWidth = 1.5;
+                [hoverPath stroke];
             }
-            continue;
         }
 
-        BOOL enabled = YES;
-        if (item.kind == EN10AnnoTBItemUndo || item.kind == EN10AnnoTBItemClear) {
-            enabled = hasStrokes;
-        }
+        [self drawPenSliderInRow:[self penSliderRowRect] track:[self penTrackRect]
+                           value:self.controller.penWidth];
+    } else {
+        /* 全部擦除 */
+        NSRect clear = [self eraserClearRect];
+        NSBezierPath *clearPath = [NSBezierPath bezierPathWithRoundedRect:clear xRadius:10.0 yRadius:10.0];
+        [EN10AnnoWhite(self.hoverClear ? 0.16 : 0.08) setFill];
+        [clearPath fill];
+        [EN10AnnoRGBA(255, 107, 107, 0.30) setStroke];
+        clearPath.lineWidth = 1.0;
+        [clearPath stroke];
+        EN10AnnoDrawIcon(EN10FAIconTrash, NSMakeRect(NSMinX(clear) + 12.0, clear.origin.y, 16.0, clear.size.height),
+                         EN10AnnoRGBA(255, 107, 107, 1.0), 13.0);
+        EN10AnnoDrawText(@"全部擦除",
+                         NSMakeRect(NSMinX(clear) + 36.0, clear.origin.y, clear.size.width - 48.0, clear.size.height),
+                         [NSFont systemFontOfSize:13.0], EN10AnnoRGBA(255, 107, 107, 1.0),
+                         NSTextAlignmentLeft, 0.0);
 
-        if (item.kind == EN10AnnoTBItemStop) {
-            NSRect r = NSInsetRect(rect, 1.0, 4.0);
-            NSColor *bg = pressed ? EN10AnnoColor(0xD70015, 1.0)
-                                  : (hovered ? EN10AnnoColor(0xFF5449, 1.0) : EN10AnnoColor(0xFF453A, 0.92));
-            [self drawRoundedBackground:r color:bg radius:12.0];
-            /* 停止方块 + 文字 */
-            NSRect sq = NSMakeRect(NSMidX(rect) - 31.0, NSMidY(rect) - 3.5, 7.0, 7.0);
-            [[NSColor whiteColor] setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:sq xRadius:1.5 yRadius:1.5] fill];
-            NSDictionary *attrs = @{
-                NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
-                NSForegroundColorAttributeName: [NSColor whiteColor]
-            };
-            [item.label drawAtPoint:NSMakePoint(NSMidX(rect) - 20.0, NSMidY(rect) - [item.label sizeWithAttributes:attrs].height / 2.0)
-                     withAttributes:attrs];
-            continue;
-        }
-
-        BOOL amberActive = NO;
-        if (item.kind == EN10AnnoTBItemPassThrough && !capturing) amberActive = YES;
-        if (item.kind == EN10AnnoTBItemInk && !self.controller.inkVisible) amberActive = YES;
-
-        NSColor *textColor;
-        NSColor *bgColor = nil;
-        if (!enabled) {
-            textColor = [NSColor colorWithWhite:1.0 alpha:0.30];
-        } else if (pressed || flashed) {
-            bgColor = EN10AnnoColor(0x2DC360, 0.88);
-            textColor = [NSColor whiteColor];
-        } else if (hovered) {
-            bgColor = amberActive ? EN10AnnoColor(0xFF9F0A, 0.30) : [NSColor colorWithWhite:1.0 alpha:0.15];
-            textColor = amberActive ? EN10AnnoColor(0xFFC15C, 1.0) : [NSColor colorWithWhite:1.0 alpha:0.96];
-        } else if (amberActive) {
-            bgColor = EN10AnnoColor(0xFF9F0A, 0.20);
-            textColor = EN10AnnoColor(0xFFC15C, 1.0);
-        } else {
-            textColor = [NSColor colorWithWhite:1.0 alpha:0.90];
-        }
-
-        if (bgColor) {
-            [self drawRoundedBackground:NSInsetRect(rect, 1.0, 4.0) color:bgColor radius:12.0];
-        }
-        [self drawText:item.label inRect:rect font:buttonFont color:textColor];
+        [self drawEraserSliderInRow:[self eraserSliderRowRect] track:[self eraserTrackRect]
+                              value:self.controller.eraserSize];
+        [self drawGestureRowAndSensitivity];
     }
 }
 
@@ -987,20 +2499,42 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     self = [super init];
     if (self) {
         _mainWindow = window;
-        _palette = EN10AnnoDefaultPalette();
-        _penIndex = 0;
-        _eraserSelected = NO;
-        _inkVisible = YES;
-        _brushScale = 1.0;
+        _selectedTool = EN10AnnoToolPen;
+        _penColorIndex = kAnnoDefaultColorIndex;
+        _penWidth = 4.0;
+        _eraserSize = 64.0;
         _capturing = NO;
+        _panelOpen = NO;
+        _panelPinned = NO;
+        _panelKind = EN10AnnoPanelKindPen;
+        _contactBase = 0.0;
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        if ([defaults objectForKey:@"EN10AnnoGestureEraser"] != nil) {
+            _gestureEraser = [defaults boolForKey:@"EN10AnnoGestureEraser"];
+        } else {
+            _gestureEraser = YES; /* 与黑板一致：默认开启 */
+        }
+        if ([defaults objectForKey:@"EN10AnnoGestureSens"] != nil) {
+            _gestureSens = MAX(0.0, MIN(100.0, [defaults doubleForKey:@"EN10AnnoGestureSens"]));
+        } else {
+            _gestureSens = 50.0; /* 与黑板一致：默认适中 */
+        }
     }
     return self;
 }
 
-- (BOOL)hasStrokes
+- (NSColor *)currentPenColor
 {
-    return self.canvasView.hasAnyStroke;
+    NSArray<NSString *> *hexes = EN10AnnoPaletteHexes();
+    NSInteger idx = MAX(0, MIN((NSInteger)hexes.count - 1, self.penColorIndex));
+    return EN10AnnoColorFromHex(hexes[(NSUInteger)idx], 1.0);
 }
+
+- (BOOL)eraserSelected { return self.selectedTool == EN10AnnoToolEraser; }
+- (BOOL)canUndoInk { return self.canvasView.canUndoInk; }
+- (BOOL)hasInk { return self.canvasView.hasInk; }
+
+#pragma mark - 窗口
 
 - (void)ensureWindows
 {
@@ -1009,10 +2543,10 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
 
     /* 1) 全屏透明覆盖层 */
     NSRect virtualFrame = EN10AnnoVirtualScreenFrame();
-    EN10AnnoWindow *overlay = [[EN10AnnoWindow alloc] initWithContentRect:virtualFrame
-                                                                styleMask:NSWindowStyleMaskBorderless
-                                                                  backing:NSBackingStoreBuffered
-                                                                    defer:NO];
+    EN10AnnoOverlayWindow *overlay = [[EN10AnnoOverlayWindow alloc] initWithContentRect:virtualFrame
+                                                                             styleMask:NSWindowStyleMaskBorderless
+                                                                               backing:NSBackingStoreBuffered
+                                                                                 defer:NO];
     overlay.opaque = NO;
     overlay.backgroundColor = [NSColor clearColor];
     overlay.hasShadow = NO;
@@ -1032,13 +2566,18 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     overlay.contentView = canvas;
     self.canvasView = canvas;
 
-    /* 2) 悬浮工具栏：层级压在覆盖层之上，批注与间歇期都常驻屏幕 */
-    NSInteger penCount = (NSInteger)self.palette.count;
-    NSSize toolbarSize = NSMakeSize(EN10AnnoToolbarWidthForPenCount(penCount), kAnnoToolbarHeight);
-    EN10AnnoToolbarPanel *panel = [[EN10AnnoToolbarPanel alloc] initWithContentRect:NSMakeRect(0, 0, toolbarSize.width, toolbarSize.height)
-                                                                          styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                                                            backing:NSBackingStoreBuffered
-                                                                              defer:NO];
+    /* 直接触控（触控屏 / Sidecar）走手势识别器；鼠标与数位板仍走 mouse 事件 */
+    EN10AnnoTouchGestureRecognizer *touchRecognizer = [[EN10AnnoTouchGestureRecognizer alloc] initWithCanvas:canvas];
+    touchRecognizer.delegate = canvas;
+    [canvas addGestureRecognizer:touchRecognizer];
+    canvas.touchRecognizer = touchRecognizer;
+
+    /* 2) 悬浮底栏：层级压在覆盖层之上，批注与间歇期都常驻屏幕 */
+    NSSize toolbarSize = NSMakeSize(EN10AnnoToolbarWidth(), kAnnoToolbarHeight);
+    EN10AnnoPanel *panel = [[EN10AnnoPanel alloc] initWithContentRect:NSMakeRect(0, 0, toolbarSize.width, toolbarSize.height)
+                                                             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                               backing:NSBackingStoreBuffered
+                                                                 defer:NO];
     panel.opaque = NO;
     panel.backgroundColor = [NSColor clearColor];
     panel.hasShadow = YES;
@@ -1050,7 +2589,6 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                NSWindowCollectionBehaviorFullScreenAuxiliary |
                                NSWindowCollectionBehaviorStationary;
-    panel.delegate = self;
     self.toolbarPanel = panel;
 
     NSVisualEffectView *effect = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, toolbarSize.width, toolbarSize.height)];
@@ -1062,6 +2600,8 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     effect.wantsLayer = YES;
     effect.layer.cornerRadius = kAnnoToolbarCorner;
     effect.layer.masksToBounds = YES;
+    /* 只留很薄的一层冷色底，让上面的液态玻璃高光 / 折射层透出背后的屏幕内容 */
+    effect.layer.backgroundColor = EN10AnnoRGBA(20, 32, 42, 0.24).CGColor;
 
     EN10AnnoToolbarView *toolbarView = [[EN10AnnoToolbarView alloc] initWithFrame:effect.bounds];
     toolbarView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -1069,7 +2609,34 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     [effect addSubview:toolbarView];
     panel.contentView = effect;
     self.toolbarView = toolbarView;
+
+    /* 3) 二级面板（画笔 / 橡皮），按需显示 */
+    NSSize panelSize = EN10AnnoPanelSize(EN10AnnoPanelKindPen);
+    EN10AnnoPanel *secondary = [[EN10AnnoPanel alloc] initWithContentRect:NSMakeRect(0, 0, panelSize.width, panelSize.height)
+                                                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                                   backing:NSBackingStoreBuffered
+                                                                     defer:NO];
+    secondary.opaque = NO;
+    secondary.backgroundColor = [NSColor clearColor];
+    secondary.hasShadow = YES;
+    secondary.level = (NSWindowLevel)(NSScreenSaverWindowLevel + 2);
+    secondary.hidesOnDeactivate = NO;
+    secondary.releasedWhenClosed = NO;
+    secondary.becomesKeyOnlyIfNeeded = YES;
+    secondary.acceptsMouseMovedEvents = YES;
+    secondary.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                   NSWindowCollectionBehaviorStationary;
+    EN10AnnoPanelView *panelView = [[EN10AnnoPanelView alloc] initWithFrame:NSMakeRect(0, 0, panelSize.width, panelSize.height)];
+    panelView.controller = self;
+    secondary.contentView = panelView;
+    self.secondaryPanel = secondary;
+    self.panelView = panelView;
+
+    [self.toolbarView reloadItems];
 }
+
+#pragma mark - 生命周期
 
 - (void)start
 {
@@ -1080,17 +2647,17 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     [self ensureWindows];
 
     self.active = YES;
-    self.capturing = NO;           /* 待批注：点笔后自动开始批注 */
-    self.penIndex = 0;
-    self.eraserSelected = NO;
-    self.inkVisible = YES;
-    self.brushScale = 1.0;
+    self.capturing = NO; /* 待批注：点笔后自动开始批注 */
+    self.selectedTool = EN10AnnoToolPen;
+    self.penColorIndex = kAnnoDefaultColorIndex; /* 批注模式笔默认红色 */
+    self.penWidth = 4.0;
+    self.eraserSize = 64.0;
 
+    [self closeSecondaryPanel];
+    self.contactBase = 0.0; /* 每次开始批注重新建立接触面积基线，与黑板一致 */
+    [self.canvasView invalidateCursorCache];
     [self.canvasView resetInk];
     self.canvasView.capturing = NO;
-    self.canvasView.inkVisible = YES;
-    self.canvasView.brushScale = 1.0;
-    [self.canvasView selectPenIndex:self.penIndex];
 
     NSRect virtualFrame = EN10AnnoVirtualScreenFrame();
     [self.overlayWindow setFrame:virtualFrame display:YES];
@@ -1100,7 +2667,7 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     [self positionAndShowToolbar];
     [self refreshToolbar];
 
-    /* 收起黑板窗口，让屏幕内容露出来；悬浮工具栏不受影响 */
+    /* 收起黑板窗口，让屏幕内容露出来；悬浮底栏不受影响 */
     [self.mainWindow orderOut:nil];
 
     if (self.onActiveChange) self.onActiveChange(YES);
@@ -1121,11 +2688,14 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     self.capturing = NO;
 
     [self saveToolbarPosition];
-    [self.overlayWindow orderOut:nil];
-    [self.toolbarPanel orderOut:nil];
-    self.overlayWindow.ignoresMouseEvents = YES;
+    [self closeSecondaryPanel];
     [self.canvasView resetInk];
     self.canvasView.capturing = NO;
+
+    self.overlayWindow.ignoresMouseEvents = YES;
+    [self.overlayWindow orderOut:nil];
+    [self.toolbarPanel orderOut:nil];
+    [self.toolbarView stopIndicatorTimer];
 
     [self.mainWindow makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -1135,13 +2705,14 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
 
 - (void)positionAndShowToolbar
 {
-    NSSize size = self.toolbarView.preferredSize;
+    NSSize size = [self.toolbarView preferredSize];
     NSRect savedRect = NSZeroRect;
     NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"EN10ScreenToolbarFrame"];
     if (saved.length > 0) savedRect = NSRectFromString(saved);
 
     BOOL valid = NO;
-    if (!NSIsEmptyRect(savedRect) && fabs(savedRect.size.width - size.width) < 2.0) {
+    if (!NSIsEmptyRect(savedRect) && fabs(savedRect.size.width - size.width) < 2.0 &&
+        fabs(savedRect.size.height - size.height) < 2.0) {
         savedRect.size = size;
         for (NSScreen *screen in NSScreen.screens) {
             NSRect usable = NSInsetRect(screen.visibleFrame, -80.0, -40.0);
@@ -1153,7 +2724,7 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     NSRect visible = targetScreen.visibleFrame;
     if (!valid) {
         savedRect.origin = NSMakePoint(NSMidX(visible) - size.width / 2.0,
-                                       NSMinY(visible) + 20.0);
+                                       NSMinY(visible) + 22.0);
     }
     if (savedRect.origin.x < NSMinX(visible) + 8.0) savedRect.origin.x = NSMinX(visible) + 8.0;
     if (savedRect.origin.x + size.width > NSMaxX(visible) - 8.0) {
@@ -1176,112 +2747,308 @@ static CGFloat EN10AnnoToolbarWidthForPenCount(NSInteger penCount)
     [[NSUserDefaults standardUserDefaults] setObject:value forKey:@"EN10ScreenToolbarFrame"];
 }
 
-- (void)windowDidMove:(NSNotification *)notification
-{
-    if (notification.object == self.toolbarPanel) {
-        [self saveToolbarPosition];
-    }
-}
-
 - (void)refreshToolbar
 {
-    [self.toolbarView setNeedsDisplay:YES];
+    [self.toolbarView reloadItems];
+    if (self.panelOpen) [self.panelView setNeedsDisplay:YES];
 }
 
-/* ---- 状态切换 ---- */
+#pragma mark - 批注状态
 
 - (void)beginCapturing
 {
+    if (!self.active || self.capturing) return;
     self.capturing = YES;
     self.canvasView.capturing = YES;
     self.overlayWindow.ignoresMouseEvents = NO;
     [NSApp activateIgnoringOtherApps:YES];
     [self.overlayWindow makeKeyAndOrderFront:nil];
     [self.overlayWindow makeFirstResponder:self.canvasView];
-    [self.canvasView applyCurrentCursor];
+    [self.canvasView applyCursor];
     [self refreshToolbar];
 }
 
 - (void)pauseCapturing
 {
-    self.capturing = NO;
-    self.canvasView.capturing = NO;
-    self.overlayWindow.ignoresMouseEvents = YES;
-    /* 覆盖层与工具栏保持原样：墨迹仍可见，工具栏仍留在屏幕上 */
-    [self refreshToolbar];
-}
-
-/* ---- 工具栏 / 键盘动作 ---- */
-
-- (void)selectPenFromToolbar:(NSInteger)index
-{
-    if (self.palette.count == 0) return;
-    NSInteger safe = MAX(0, MIN((NSInteger)self.palette.count - 1, index));
-    self.penIndex = safe;
-    self.eraserSelected = NO;
-    [self.canvasView selectPenIndex:safe];
-    [self beginCapturing];
-}
-
-- (void)selectEraserFromToolbar
-{
-    self.eraserSelected = YES;
-    [self.canvasView selectEraserTool];
-    [self beginCapturing];
-}
-
-- (void)widthDownFromToolbar
-{
-    self.brushScale = MAX(0.35, self.brushScale * 0.85);
-    self.canvasView.brushScale = self.brushScale;
-    [self.canvasView applyCurrentCursor];
-    [self refreshToolbar];
-}
-
-- (void)widthUpFromToolbar
-{
-    self.brushScale = MIN(3.0, self.brushScale * 1.18);
-    self.canvasView.brushScale = self.brushScale;
-    [self.canvasView applyCurrentCursor];
-    [self refreshToolbar];
-}
-
-- (void)undoFromToolbar
-{
-    [self.canvasView undoLastStroke];
-    [self refreshToolbar];
-}
-
-- (void)clearFromToolbar
-{
-    [self.canvasView clearInk];
-    [self refreshToolbar];
-}
-
-- (void)toggleInkFromToolbar
-{
-    self.inkVisible = !self.inkVisible;
-    self.canvasView.inkVisible = self.inkVisible;
-    [self refreshToolbar];
-}
-
-- (void)togglePassthroughFromToolbar
-{
     if (self.capturing) {
-        [self pauseCapturing];
+        self.capturing = NO;
+        /* setCapturing:NO 会把仍在进行的手指/鼠标笔迹正常收笔，与黑板 flushTouches 一致 */
+        self.canvasView.capturing = NO;
+        self.overlayWindow.ignoresMouseEvents = YES;
+    }
+    [self closeTransientPanel];
+    [self refreshToolbar];
+}
+
+- (void)canvasInkDidChange
+{
+    [self refreshToolbar];
+}
+
+#pragma mark - 工具栏动作
+
+- (void)toolbarSelectPen
+{
+    if (!self.active) return;
+    [self.canvasView finishAllActiveStrokes];
+    if (self.panelOpen && self.panelPinned) {
+        if (!self.capturing) [self beginCapturing];
+        if (self.panelKind != EN10AnnoPanelKindPen) {
+            NSSize size = EN10AnnoPanelSize(EN10AnnoPanelKindPen);
+            self.panelKind = EN10AnnoPanelKindPen;
+            self.panelView.kind = EN10AnnoPanelKindPen;
+            self.panelView.pinned = YES;
+            [self.secondaryPanel setFrame:NSMakeRect(self.secondaryPanel.frame.origin.x,
+                                                     self.secondaryPanel.frame.origin.y,
+                                                     size.width, size.height)
+                                  display:YES];
+            self.panelView.frame = NSMakeRect(0, 0, size.width, size.height);
+        }
+        self.selectedTool = EN10AnnoToolPen;
+        [self refreshToolbar];
+        return;
+    }
+
+    if (self.selectedTool == EN10AnnoToolPen) {
+        if (!self.capturing) [self beginCapturing];
+        if (self.panelOpen && self.panelKind == EN10AnnoPanelKindPen) {
+            [self closeSecondaryPanel];
+        } else {
+            [self closeSecondaryPanel];
+            [self openPanelKind:EN10AnnoPanelKindPen];
+        }
     } else {
+        [self closeSecondaryPanel];
+        self.selectedTool = EN10AnnoToolPen;
         [self beginCapturing];
+        [self refreshToolbar];
     }
 }
 
-- (void)stopFromToolbar
+- (void)toolbarSelectEraser
+{
+    if (!self.active) return;
+    [self.canvasView finishAllActiveStrokes];
+    if (self.panelOpen && self.panelPinned) {
+        /* 固定面板与黑板一致：切工具时不收起固定面板 */
+        self.selectedTool = EN10AnnoToolEraser;
+        [self beginCapturing];
+        [self refreshToolbar];
+        return;
+    }
+    if (self.selectedTool == EN10AnnoToolEraser) {
+        if (!self.capturing) [self beginCapturing];
+        if (self.panelOpen && self.panelKind == EN10AnnoPanelKindEraser) {
+            [self closeSecondaryPanel];
+        } else {
+            [self closeSecondaryPanel];
+            [self openPanelKind:EN10AnnoPanelKindEraser];
+        }
+    } else {
+        [self closeSecondaryPanel];
+        self.selectedTool = EN10AnnoToolEraser;
+        [self beginCapturing];
+        [self refreshToolbar];
+    }
+}
+
+- (void)toolbarUndo
+{
+    if (!self.active) return;
+    [self.canvasView finishAllActiveStrokes];
+    [self closeTransientPanel];
+    [self.canvasView undoStroke];
+}
+
+- (void)toolbarClear
+{
+    if (!self.active) return;
+    [self.canvasView finishAllActiveStrokes];
+    [self closeTransientPanel];
+    [self.canvasView clearInkUndoable];
+}
+
+- (void)toolbarStopKeep
+{
+    if (!self.active) return;
+    [self pauseCapturing];
+}
+
+- (void)toolbarStopClear
+{
+    if (!self.active) return;
+    [self closeSecondaryPanel];
+    [self.canvasView clearInkAndHistory];
+    [self pauseCapturing];
+}
+
+- (void)toolbarReturnToBoard
 {
     [self stop];
 }
 
-- (void)canvasStrokesDidChange
+- (void)eraserPanelClearAll
 {
+    if (!self.active) return;
+    [self.canvasView finishAllActiveStrokes];
+    [self closeSecondaryPanel];
+    [self.canvasView clearInkAndHistory];
     [self refreshToolbar];
+}
+
+#pragma mark - 二级面板
+
+- (void)openPanelKind:(EN10AnnoPanelKind)kind
+{
+    NSSize size = EN10AnnoPanelSize(kind);
+    self.panelOpen = YES;
+    self.panelPinned = NO;
+    self.panelKind = kind;
+
+    self.panelView.kind = kind;
+    self.panelView.pinned = NO;
+    [self.secondaryPanel setContentSize:size];
+    self.panelView.frame = NSMakeRect(0, 0, size.width, size.height);
+    [self positionDockedPanelForKind:kind];
+
+    [self.secondaryPanel orderFrontRegardless];
+    [self.panelView setNeedsDisplay:YES];
+}
+
+- (void)positionDockedPanelForKind:(EN10AnnoPanelKind)kind
+{
+    NSSize size = EN10AnnoPanelSize(kind);
+    EN10AnnoTBItemKind anchorKind = (kind == EN10AnnoPanelKindEraser) ? EN10AnnoTBItemEraser : EN10AnnoTBItemPen;
+    NSRect anchor = [self.toolbarView screenRectForKind:anchorKind];
+    NSScreen *screen = self.toolbarPanel.screen ?: [NSScreen mainScreen];
+    NSRect visible = screen.visibleFrame;
+
+    CGFloat x = NSMidX(anchor) - size.width / 2.0;
+    x = MAX(NSMinX(visible) + 12.0, MIN(NSMaxX(visible) - size.width - 12.0, x));
+    CGFloat y = NSMaxY(anchor) + 10.0;
+    if (y + size.height > NSMaxY(visible) - 8.0) {
+        y = self.toolbarPanel.frame.origin.y - size.height - 10.0;
+        if (y < NSMinY(visible) + 8.0) y = NSMaxY(visible) - size.height - 8.0;
+    }
+    [self.secondaryPanel setFrameOrigin:NSMakePoint(round(x), round(y))];
+}
+
+- (void)togglePanelPin
+{
+    if (!self.panelOpen) return;
+    if (!self.panelPinned) {
+        /* 与黑板一致：图钉按下后从当前位置“拔”出来固定，不跳位置 */
+        self.panelPinned = YES;
+        self.panelView.pinned = YES;
+        [self.panelView setNeedsDisplay:YES];
+    } else {
+        self.panelPinned = NO;
+        self.panelView.pinned = NO;
+        [self positionDockedPanelForKind:self.panelKind];
+        [self.panelView setNeedsDisplay:YES];
+    }
+}
+
+- (void)closeSecondaryPanel
+{
+    if (!self.panelOpen && !self.panelPinned) return;
+    self.panelOpen = NO;
+    self.panelPinned = NO;
+    self.panelView.pinned = NO;
+    [self.secondaryPanel orderOut:nil];
+}
+
+- (void)closeTransientPanel
+{
+    if (self.panelOpen && !self.panelPinned) {
+        [self closeSecondaryPanel];
+    }
+}
+
+#pragma mark - 面板参数
+
+- (void)selectPenColorAtIndex:(NSInteger)index
+{
+    NSInteger count = (NSInteger)EN10AnnoPaletteHexes().count;
+    self.penColorIndex = MAX(0, MIN(count - 1, index));
+    [self.panelView setNeedsDisplay:YES];
+}
+
+- (void)setPenWidthValue:(CGFloat)value
+{
+    self.penWidth = MAX(1.0, MIN(24.0, round(value)));
+    [self.panelView setNeedsDisplay:YES];
+}
+
+- (void)setEraserSizeValue:(CGFloat)value
+{
+    CGFloat size = MAX(12.0, MIN(180.0, round(value)));
+    if (fabs(size - self.eraserSize) < 0.01) return;
+    self.eraserSize = size;
+    [self.canvasView invalidateCursorCache];
+    [self.canvasView applyCursor];
+    [self.panelView setNeedsDisplay:YES];
+}
+
+/* ---- 手势橡皮：阈值 / 自适应基线 / 宽度与黑板 1:1 一致 ---- */
+
+- (void)setGestureEraserEnabled:(BOOL)enabled
+{
+    BOOL value = enabled;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (value && self.gestureSens <= 0.0) {
+        /* 灵敏度为 0 时重新打开开关：恢复默认适中，黑板设置页同款逻辑 */
+        self.gestureSens = 50.0;
+        [defaults setDouble:self.gestureSens forKey:@"EN10AnnoGestureSens"];
+    }
+    self.gestureEraser = value;
+    [defaults setBool:value forKey:@"EN10AnnoGestureEraser"];
+    [self.panelView setNeedsDisplay:YES];
+}
+
+- (void)toggleGestureEraser
+{
+    [self setGestureEraserEnabled:!self.gestureEraser];
+}
+
+- (void)setGestureSensitivityValue:(CGFloat)value
+{
+    CGFloat v = MAX(0.0, MIN(100.0, round(value)));
+    self.gestureSens = v;
+    self.gestureEraser = (v > 0.0); /* 与黑板设置一致：拖到 0 自动关闭，拖起来自动开启 */
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setDouble:v forKey:@"EN10AnnoGestureSens"];
+    [defaults setBool:self.gestureEraser forKey:@"EN10AnnoGestureEraser"];
+    [self.panelView setNeedsDisplay:YES];
+}
+
+- (CGFloat)gestureThreshold
+{
+    CGFloat base = self.contactBase > 0.0 ? self.contactBase : 24.0;
+    return MAX(14.0, base * (2.55 - self.gestureSens / 100.0 * 1.35));
+}
+
+- (void)noteContactSize:(CGFloat)contactSize
+{
+    if (!(contactSize > 0.0)) return;
+    if (self.contactBase > 0.0) {
+        self.contactBase = self.contactBase * 0.82 + contactSize * 0.18;
+    } else {
+        self.contactBase = contactSize;
+    }
+}
+
+- (BOOL)shouldGestureEraseWithContactSize:(CGFloat)contactSize kind:(EN10AnnoPointerKind)kind
+{
+    if (!self.gestureEraser || !(self.gestureSens > 0.0)) return NO;
+    if (kind == EN10AnnoPointerMouse) return NO;
+    if (!(contactSize > 0.0)) return NO;
+    return contactSize >= [self gestureThreshold];
+}
+
+- (CGFloat)gestureEraseWidthWithContactSize:(CGFloat)contactSize
+{
+    return MAX(self.eraserSize, MIN(self.eraserSize * 1.5, contactSize * 1.6));
 }
 
 @end
